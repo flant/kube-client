@@ -1,6 +1,5 @@
-# Run unit tests.
 # Starts for new and updated pull requests.
-name: Unit tests
+name: Tests
 on:
   pull_request:
     types: [opened, synchronize]
@@ -35,3 +34,24 @@ jobs:
           export GOOS=linux
 
           go test ./...
+
+  run_cbor_integration_tests:
+    name: Run CBOR integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+      - name: Install kind
+        run: |
+          export GOBIN="$RUNNER_TEMP/kind-bin"
+          go install sigs.k8s.io/kind@v0.33.0
+          echo "$GOBIN" >> "$GITHUB_PATH"
+      - name: Run CBOR integration tests
+        run: make test-cbor-integration

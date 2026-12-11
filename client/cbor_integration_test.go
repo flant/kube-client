@@ -1,0 +1,334 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	authv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+
+	"github.com/flant/kube-client/internal/cbor/cbortest"
+)
+
+var configMapsGVR = schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+
+func TestCBORIntegration(t *testing.T) {
+	kubeconfig := os.Getenv("KUBE_CLIENT_CBOR_TEST_KUBECONFIG")
+	if kubeconfig == "" {
+		t.Skip("set KUBE_CLIENT_CBOR_TEST_KUBECONFIG to run against a test kube-apiserver")
+	}
+
+	enabled, err := strconv.ParseBool(os.Getenv("KUBE_CLIENT_CBOR_TEST_ENABLED"))
+	require.NoError(t, err, "set KUBE_CLIENT_CBOR_TEST_ENABLED to match the server's CBORServingAndStorage gate")
+
+	adminConfig, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+	require.NoError(t, err)
+
+	admin, err := kubernetes.NewForConfig(adminConfig)
+	require.NoError(t, err)
+
+	version, err := admin.Discovery().ServerVersion()
+	require.NoError(t, err)
+	require.Equal(t, "1", version.Major)
+	require.Contains(t, []string{"35", "36"}, version.Minor)
+
+	t.Logf("kube-apiserver %s with CBORServingAndStorage=%t", version.GitVersion, enabled)
+	t.Setenv("FLANT_KUBE_CLIENT_IN_MEMORY_DISCOVERY_CACHE", "1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	cfg, namespace := cborIntegrationServiceAccount(ctx, t, admin, adminConfig)
+	t.Run("negotiation", func(t *testing.T) {
+		testRealCBORNegotiation(ctx, t, cfg, namespace, enabled, version.Minor == "36")
+	})
+
+	t.Run("probe failure", func(t *testing.T) {
+		testRealCBORFallback(ctx, t, cfg, namespace)
+	})
+}
+
+func cborIntegrationServiceAccount(ctx context.Context, t *testing.T, admin *kubernetes.Clientset, adminConfig *rest.Config) (*rest.Config, string) {
+	t.Helper()
+
+	ns, err := admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "kube-client-cbor-"},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		assert.NoError(t, admin.CoreV1().Namespaces().Delete(ctx, ns.Name, metav1.DeleteOptions{}))
+	})
+
+	const name = "probe"
+
+	accounts := admin.CoreV1().ServiceAccounts(ns.Name)
+	_, err = accounts.Create(ctx, &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	_, err = admin.RbacV1().Roles(ns.Name).Create(ctx, &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Rules: []rbacv1.PolicyRule{{
+			APIGroups: []string{""},
+			Resources: []string{"configmaps"},
+			Verbs:     []string{"get", "list", "watch", "create", "update"},
+		}},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	_, err = admin.RbacV1().RoleBindings(ns.Name).Create(ctx, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: name, Namespace: ns.Name}},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	token, err := accounts.CreateToken(ctx, name, &authv1.TokenRequest{}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	cfg := rest.AnonymousClientConfig(adminConfig)
+	cfg.BearerToken = token.Status.Token
+
+	serviceClient, err := kubernetes.NewForConfig(cfg)
+	require.NoError(t, err)
+
+	review, err := serviceClient.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authv1.SelfSubjectReview{}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.Equal(t, "system:serviceaccount:"+ns.Name+":"+name, review.Status.UserInfo.Username)
+
+	require.Eventually(t, func() bool {
+		_, err := serviceClient.CoreV1().ConfigMaps(ns.Name).List(ctx, metav1.ListOptions{})
+		return err == nil
+	}, 5*time.Second, 50*time.Millisecond, "wait for the namespaced role binding")
+
+	return cfg, ns.Name
+}
+
+type cborTestRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn cborTestRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+type cborTestExchange struct {
+	path     string
+	request  string
+	response string
+	status   int
+}
+
+func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config, namespace string, enabled, largeBodies bool) {
+	t.Helper()
+
+	cfg = rest.CopyConfig(cfg)
+
+	exchanges := make(chan cborTestExchange, 32)
+
+	cfg.Wrap(func(next http.RoundTripper) http.RoundTripper {
+		return cborTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+			resp, err := next.RoundTrip(req)
+			if err == nil {
+				request, _, _ := mime.ParseMediaType(req.Header.Get("Content-Type"))
+				response, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+
+				exchanges <- cborTestExchange{
+					path:     req.URL.Path,
+					request:  request,
+					response: response,
+					status:   resp.StatusCode,
+				}
+			}
+
+			return resp, err
+		})
+	})
+
+	c := New()
+	c.WithRestConfig(cfg)
+	require.NoError(t, c.Init())
+
+	reviews := 1
+	if enabled && !largeBodies {
+		reviews = 2
+	}
+
+	require.Len(t, exchanges, reviews, "SelfSubjectReview requests during Init")
+
+	probe := <-exchanges
+	require.Equal(t, cbortest.SelfSubjectReviewPath, probe.path)
+	require.Equal(t, runtime.ContentTypeCBOR, probe.request)
+
+	switch {
+	case !enabled:
+		require.Contains(t, []int{http.StatusNotAcceptable, http.StatusUnsupportedMediaType}, probe.status)
+	case !largeBodies:
+		require.Equal(t, http.StatusBadRequest, probe.status)
+
+		fallback := <-exchanges
+		require.Equal(t, cbortest.SelfSubjectReviewPath, fallback.path)
+		require.Equal(t, runtime.ContentTypeJSON, fallback.request)
+		require.Equal(t, runtime.ContentTypeCBOR, fallback.response)
+		require.Equal(t, http.StatusCreated, fallback.status)
+	default:
+		require.Equal(t, http.StatusCreated, probe.status)
+		require.Equal(t, runtime.ContentTypeCBOR, probe.response)
+	}
+
+	readType, watchType, writeType := runtime.ContentTypeJSON, runtime.ContentTypeJSON, runtime.ContentTypeJSON
+	if enabled {
+		readType, watchType = runtime.ContentTypeCBOR, runtime.ContentTypeCBORSequence
+		if largeBodies {
+			writeType = runtime.ContentTypeCBOR
+		}
+	}
+
+	cms := c.Dynamic().Resource(configMapsGVR).Namespace(namespace)
+	list, err := cms.List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Equal(t, readType, (<-exchanges).response)
+
+	stream, err := cms.Watch(ctx, metav1.ListOptions{ResourceVersion: list.GetResourceVersion()})
+	require.NoError(t, err)
+	require.Equal(t, watchType, (<-exchanges).response)
+
+	defer stream.Stop()
+
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "cbor-probe"},
+		"data":       map[string]any{"value": "before"},
+	}}
+	created, err := cms.Create(ctx, obj, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	creation := <-exchanges
+	require.Equal(t, writeType, creation.request)
+	require.Equal(t, readType, creation.response)
+
+	select {
+	case event := <-stream.ResultChan():
+		require.Equal(t, watch.Added, event.Type, event.Object)
+
+		watched, ok := event.Object.(*unstructured.Unstructured)
+		require.True(t, ok, "unexpected watch object %T", event.Object)
+		require.Equal(t, created, watched)
+	case <-ctx.Done():
+		t.Fatal("real kube-apiserver did not send an ADDED event")
+	}
+
+	require.NoError(t, unstructured.SetNestedField(created.Object, "after", "data", "value"))
+
+	updated, err := cms.Update(ctx, created, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	update := <-exchanges
+	require.Equal(t, writeType, update.request)
+	require.Equal(t, readType, update.response)
+
+	fetched, err := cms.Get(ctx, updated.GetName(), metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, readType, (<-exchanges).response)
+	require.Equal(t, updated, fetched)
+}
+
+func testRealCBORFallback(ctx context.Context, t *testing.T, cfg *rest.Config, namespace string) {
+	t.Helper()
+
+	for _, failure := range []struct {
+		name   string
+		code   int
+		reason metav1.StatusReason
+	}{
+		{name: "forbidden", code: http.StatusForbidden, reason: metav1.StatusReasonForbidden},
+		{name: "not found", code: http.StatusNotFound, reason: metav1.StatusReasonNotFound},
+		{name: "timeout"},
+	} {
+		t.Run(failure.name, func(t *testing.T) {
+			cfg := rest.CopyConfig(cfg)
+
+			var reviews atomic.Int32
+
+			listMedia := make(chan string, 1)
+
+			cfg.Wrap(func(next http.RoundTripper) http.RoundTripper {
+				return cborTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path != cbortest.SelfSubjectReviewPath {
+						resp, err := next.RoundTrip(req)
+						if err == nil && req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/configmaps") {
+							mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+							listMedia <- mediaType
+						}
+
+						return resp, err
+					}
+
+					reviews.Add(1)
+
+					if req.Body != nil {
+						_ = req.Body.Close()
+					}
+
+					// Limit the injected fault to SelfSubjectReview. Resource
+					// requests use the real API and the same ServiceAccount.
+					if failure.code == 0 {
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					}
+
+					body, err := json.Marshal(metav1.Status{
+						TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+						Status:   metav1.StatusFailure,
+						Code:     int32(failure.code),
+						Reason:   failure.reason,
+						Message:  http.StatusText(failure.code),
+					})
+					if err != nil {
+						return nil, err
+					}
+
+					return &http.Response{
+						StatusCode: failure.code,
+						Header:     http.Header{"Content-Type": []string{runtime.ContentTypeJSON}},
+						Body:       io.NopCloser(strings.NewReader(string(body))),
+						Request:    req,
+					}, nil
+				})
+			})
+
+			c := New()
+			c.WithRestConfig(cfg)
+			require.NoError(t, c.Init())
+			require.Equal(t, int32(1), reviews.Load())
+
+			_, err := c.Dynamic().Resource(configMapsGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Equal(t, runtime.ContentTypeJSON, <-listMedia)
+		})
+	}
+}

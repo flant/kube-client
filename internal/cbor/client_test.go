@@ -40,42 +40,48 @@ func widgets(c *Client) dynamic.ResourceInterface {
 }
 
 func TestProbe(t *testing.T) {
-	featuretesting.SetFeatureDuringTest(t, features.ClientsAllowCBOR, true)
-	featuretesting.SetFeatureDuringTest(t, features.ClientsPreferCBOR, true)
+	cbortest.ForEachCBORFeatureCombination(t, func(t *testing.T) {
+		tests := map[string]struct {
+			cbor        bool
+			smallBodies bool
+			want        Support
+		}{
+			"JSON only":         {want: None},
+			"CBOR before v1.36": {cbor: true, smallBodies: true, want: Responses},
+			"CBOR":              {cbor: true, want: ResponsesAndRequests},
+		}
 
-	tests := map[string]struct {
-		cbor        bool
-		smallBodies bool
-		want        Support
-	}{
-		"JSON only":         {want: None},
-		"CBOR before v1.36": {cbor: true, smallBodies: true, want: Responses},
-		"CBOR":              {cbor: true, want: ResponsesAndRequests},
-	}
+		for name, tt := range tests {
+			t.Run(name, func(t *testing.T) {
+				srv := cbortest.NewServer(t)
+				srv.SetCBOR(tt.cbor)
+				srv.SetSmallBodies(tt.smallBodies)
 
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			srv := cbortest.NewServer(t)
-			srv.SetCBOR(tt.cbor)
-			srv.SetSmallBodies(tt.smallBodies)
+				c := newClient(t, srv.URL)
+				ctx := context.Background()
+				support, err := c.Probe(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, support)
 
-			c := newClient(t, srv.URL)
-			ctx := context.Background()
-			support, err := c.Probe(ctx)
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, support)
+				_, err = widgets(c).Create(ctx, newWidget("new", nil), metav1.CreateOptions{})
+				require.NoError(t, err)
 
-			_, err = widgets(c).Create(ctx, newWidget("new", nil), metav1.CreateOptions{})
-			require.NoError(t, err)
+				wantContentType := runtime.ContentTypeJSON
+				if support == ResponsesAndRequests {
+					wantContentType = runtime.ContentTypeCBOR
+				}
 
-			wantContentType := runtime.ContentTypeJSON
-			if support == ResponsesAndRequests {
-				wantContentType = runtime.ContentTypeCBOR
-			}
+				assert.Equal(t, wantContentType, srv.LastRequest().ContentType)
 
-			assert.Equal(t, wantContentType, srv.LastRequest().ContentType)
-		})
-	}
+				wantResponseType := runtime.ContentTypeJSON
+				if tt.cbor {
+					wantResponseType = runtime.ContentTypeCBOR
+				}
+
+				assert.Equal(t, wantResponseType, srv.LastRequest().Response)
+			})
+		}
+	})
 }
 
 // An API server that cannot be asked is an error, not a server without CBOR.
@@ -146,55 +152,49 @@ func TestErrorStatus(t *testing.T) {
 }
 
 func TestWatch(t *testing.T) {
-	for _, gates := range []struct {
-		name   string
-		allow  bool
-		prefer bool
-	}{
-		{name: "both disabled"},
-		{name: "allow enabled", allow: true},
-		{name: "both enabled", allow: true, prefer: true},
-	} {
-		t.Run(gates.name, func(t *testing.T) {
-			featuretesting.SetFeatureDuringTest(t, features.ClientsAllowCBOR, gates.allow)
-			featuretesting.SetFeatureDuringTest(t, features.ClientsPreferCBOR, gates.prefer)
+	cbortest.ForEachCBORFeatureCombination(t, func(t *testing.T) {
+		status := &metav1.Status{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+			Status:   metav1.StatusFailure,
+			Reason:   metav1.StatusReasonExpired,
+			Message:  "resource version expired",
+			Code:     http.StatusGone,
+		}
 
-			srv := cbortest.NewServer(t)
-			srv.SetCBOR(true)
-			srv.SetWidgetDepth(150)
+		srv := cbortest.NewServer(t)
+		srv.SetCBOR(true)
+		srv.SetWidgets(1)
+		srv.SetWidgetDepth(150)
+		srv.SetWatchError(status)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 
-			resource := widgets(probedClient(t, srv))
-			obj, err := resource.Get(ctx, "widget-0", metav1.GetOptions{})
-			require.NoError(t, err)
+		resource := widgets(probedClient(t, srv))
+		obj, err := resource.Get(ctx, "widget-0", metav1.GetOptions{})
+		require.NoError(t, err)
 
-			list, err := resource.List(ctx, metav1.ListOptions{})
-			require.NoError(t, err)
-			require.Len(t, list.Items, 3)
-			require.Equal(t, *obj, list.Items[0])
+		list, err := resource.List(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
+		require.Equal(t, []unstructured.Unstructured{*obj}, list.Items)
 
-			w, err := resource.Watch(ctx, metav1.ListOptions{})
-			require.NoError(t, err)
+		w, err := resource.Watch(ctx, metav1.ListOptions{})
+		require.NoError(t, err)
 
-			defer w.Stop()
+		defer w.Stop()
 
-			var watched []unstructured.Unstructured
+		var events []watch.Event
 
-			for event := range w.ResultChan() {
-				require.Equal(t, watch.Added, event.Type, event.Object)
+		for event := range w.ResultChan() {
+			events = append(events, event)
+		}
 
-				obj, ok := event.Object.(*unstructured.Unstructured)
-				require.True(t, ok, event.Object)
-
-				watched = append(watched, *obj)
-			}
-
-			require.Equal(t, list.Items, watched)
-			assert.Equal(t, runtime.ContentTypeCBORSequence, srv.LastRequest().Response)
-		})
-	}
+		require.Equal(t, []watch.Event{
+			{Type: watch.Added, Object: obj},
+			{Type: watch.Error, Object: status},
+		}, events)
+		assert.Equal(t, runtime.ContentTypeCBORSequence, srv.LastRequest().Response)
+	})
 }
 
 func newWidget(name string, spec map[string]any) *unstructured.Unstructured {
@@ -254,9 +254,17 @@ func TestCreateSendsCBORAfterProbe(t *testing.T) {
 	assert.Equal(t, obj.Object["spec"], created.Object["spec"])
 
 	resource := widgets(c)
-	updated, err := resource.UpdateStatus(ctx, obj, metav1.UpdateOptions{})
+	updated, err := resource.Update(ctx, obj, metav1.UpdateOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, obj, updated)
+	assert.Equal(t, http.MethodPut, srv.LastRequest().Method)
+	assert.Equal(t, cbortest.WidgetsPath+"/new", srv.LastRequest().Path)
+	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().ContentType)
+
+	updated, err = resource.UpdateStatus(ctx, obj, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, obj, updated)
+	assert.Equal(t, http.MethodPut, srv.LastRequest().Method)
 	assert.Equal(t, cbortest.WidgetsPath+"/new/status", srv.LastRequest().Path)
 	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().ContentType)
 
@@ -264,6 +272,13 @@ func TestCreateSendsCBORAfterProbe(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, string(types.ApplyYAMLPatchType), srv.LastRequest().ContentType)
 	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().Response)
+
+	mergePatch, err := runtime.Encode(unstructured.UnstructuredJSONScheme, obj)
+	require.NoError(t, err)
+
+	_, err = resource.Patch(ctx, obj.GetName(), types.MergePatchType, mergePatch, metav1.PatchOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, string(types.MergePatchType), srv.LastRequest().ContentType)
 
 	patch, err := runtime.Encode(unstructuredEncoder, obj)
 	require.NoError(t, err)

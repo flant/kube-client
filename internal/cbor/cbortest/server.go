@@ -56,6 +56,7 @@ type Server struct {
 	smallBodies bool
 	widgets     int
 	widgetDepth int
+	watchError  *metav1.Status
 	requests    []Request
 }
 
@@ -113,6 +114,14 @@ func (s *Server) SetWidgetDepth(depth int) {
 	s.widgetDepth = depth
 }
 
+// SetWatchError adds an ERROR event after the widgets.
+func (s *Server) SetWatchError(status *metav1.Status) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.watchError = status.DeepCopy()
+}
+
 // Requests returns the requests received so far.
 func (s *Server) Requests() []Request {
 	s.mu.Lock()
@@ -152,6 +161,7 @@ func (s *Server) RequestsTo(path string) int {
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	unavailable, cbor, smallBodies, widgets, depth := s.unavailable, s.cbor, s.smallBodies, s.widgets, s.widgetDepth
+	watchError := s.watchError
 	s.mu.Unlock()
 
 	req := Request{Method: r.Method, Path: r.URL.Path, Accept: r.Header.Get("Accept")}
@@ -169,7 +179,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case (r.Method == http.MethodPut || r.Method == http.MethodPatch) && strings.HasPrefix(r.URL.Path, WidgetsPath+"/"):
 		req.Response, req.Status = writeObject(w, r, mediaType, cbor, smallBodies)
 	case r.Method == http.MethodGet && r.URL.Path == WidgetsPath && r.URL.Query().Get("watch") == "true":
-		req.Response, req.Status = watchWidgets(w, mediaType, widgets, depth)
+		req.Response, req.Status = watchWidgets(w, mediaType, widgets, depth, watchError)
 	case r.Method == http.MethodGet && r.URL.Path == WidgetsPath:
 		req.Response, req.Status = write(w, mediaType, http.StatusOK, widgetList(widgets, depth))
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, WidgetsPath+"/widget-"):
@@ -226,7 +236,7 @@ func writeObject(w http.ResponseWriter, r *http.Request, mediaType string, cbor,
 	var obj *unstructured.Unstructured
 
 	switch contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); {
-	case contentType == runtime.ContentTypeJSON, contentType == string(types.ApplyYAMLPatchType):
+	case contentType == runtime.ContentTypeJSON, contentType == string(types.ApplyYAMLPatchType), contentType == string(types.MergePatchType):
 		decoded, _, err := unstructured.UnstructuredJSONScheme.Decode(data, nil, nil)
 		if err != nil {
 			return writeStatus(w, mediaType, http.StatusBadRequest)
@@ -280,9 +290,9 @@ func getWidget(w http.ResponseWriter, mediaType, suffix string, widgets, depth i
 	return write(w, mediaType, http.StatusOK, &obj)
 }
 
-// watchWidgets sends an ADDED event for each widget: a CBOR sequence or one
-// JSON object per line, as kube-apiserver does.
-func watchWidgets(w http.ResponseWriter, mediaType string, widgets, depth int) (string, int) {
+// watchWidgets sends widget events and an optional ERROR as a CBOR sequence
+// or as newline-delimited JSON.
+func watchWidgets(w http.ResponseWriter, mediaType string, widgets, depth int, status *metav1.Status) (string, int) {
 	contentType := mediaType
 	if mediaType == runtime.ContentTypeCBOR {
 		contentType = runtime.ContentTypeCBORSequence
@@ -294,28 +304,39 @@ func watchWidgets(w http.ResponseWriter, mediaType string, widgets, depth int) (
 	for i := range widgets {
 		obj := widget(i, depth)
 
-		raw, err := encode(mediaType, &obj)
-		if err != nil {
+		if err := writeWatchEvent(w, mediaType, "ADDED", &obj); err != nil {
 			return contentType, http.StatusInternalServerError
 		}
+	}
 
-		event := &metav1.WatchEvent{Type: "ADDED", Object: runtime.RawExtension{Raw: raw}}
-
-		var frame []byte
-		if mediaType == runtime.ContentTypeCBOR {
-			frame, err = runtime.Encode(eventEncoder, event)
-		} else {
-			frame, err = json.Marshal(event)
-		}
-
-		if err != nil {
+	if status != nil {
+		if err := writeWatchEvent(w, mediaType, "ERROR", status); err != nil {
 			return contentType, http.StatusInternalServerError
 		}
-
-		_, _ = w.Write(frame)
 	}
 
 	return contentType, http.StatusOK
+}
+
+func writeWatchEvent(w http.ResponseWriter, mediaType, eventType string, obj runtime.Object) error {
+	raw, err := encode(mediaType, obj)
+	if err != nil {
+		return err
+	}
+
+	event := &metav1.WatchEvent{Type: eventType, Object: runtime.RawExtension{Raw: raw}}
+	if mediaType == runtime.ContentTypeJSON {
+		return json.NewEncoder(w).Encode(event)
+	}
+
+	frame, err := runtime.Encode(eventEncoder, event)
+	if err != nil {
+		return err
+	}
+
+	_, err = w.Write(frame)
+
+	return err
 }
 
 func write(w http.ResponseWriter, mediaType string, status int, obj runtime.Object) (string, int) {

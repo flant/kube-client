@@ -12,6 +12,10 @@ lint: golangci-lint ## Run linter.
 test: go-check
 	@$(GO) test --race --cover ./...
 
+.PHONY: test-cbor-integration
+test-cbor-integration: ## Test CBOR against isolated kind clusters on Kubernetes 1.35 and 1.36.
+	@bash hack/test-cbor-integration.sh
+
 ## Run all generate-* jobs in bulk.
 .PHONY: generate
 generate: update-workflows-go-version update-workflows-golangci-lint-version

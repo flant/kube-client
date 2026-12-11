@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/features"
 	featuretesting "k8s.io/client-go/features/testing"
 	"k8s.io/client-go/rest"
@@ -90,40 +91,57 @@ func TestInitKeepsJSONWhenTheAPIServerHasNoCBOR(t *testing.T) {
 }
 
 func TestCBOROptOutKeepsJSON(t *testing.T) {
-	featuretesting.SetFeatureDuringTest(t, features.ClientsAllowCBOR, true)
-	featuretesting.SetFeatureDuringTest(t, features.ClientsPreferCBOR, true)
+	cbortest.ForEachCBORFeatureCombination(t, func(t *testing.T) {
+		for name, opt := range map[string]func(*Client){
+			"WithCBOR(false)":                     func(c *Client) { c.WithCBOR(false) },
+			"WithAcceptOnlyJSONContentType(true)": func(c *Client) { c.WithAcceptOnlyJSONContentType(true) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				srv := cbortest.NewServer(t)
+				srv.SetCBOR(true)
 
-	for name, opt := range map[string]func(*Client){
-		"WithCBOR(false)":                     func(c *Client) { c.WithCBOR(false) },
-		"WithAcceptOnlyJSONContentType(true)": func(c *Client) { c.WithAcceptOnlyJSONContentType(true) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			srv := cbortest.NewServer(t)
-			srv.SetCBOR(true)
+				c := initClient(t, srv, opt)
+				require.Empty(t, srv.Requests())
 
-			c := initClient(t, srv, opt)
-			require.Empty(t, srv.Requests())
+				listWidgets(t, c)
+				assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Accept)
 
-			listWidgets(t, c)
-			assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Accept)
+				obj := &unstructured.Unstructured{}
+				obj.SetAPIVersion("example.com/v1")
+				obj.SetKind("Widget")
+				obj.SetName("new")
 
-			obj := &unstructured.Unstructured{}
-			obj.SetAPIVersion("example.com/v1")
-			obj.SetKind("Widget")
-			obj.SetName("new")
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
 
-			ctx := context.Background()
-			resource := c.Dynamic().Resource(cbortest.Widgets).Namespace("default")
-			_, err := resource.Create(ctx, obj, metav1.CreateOptions{})
-			require.NoError(t, err)
-			assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().ContentType)
-			assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Response)
+				resource := c.Dynamic().Resource(cbortest.Widgets).Namespace("default")
+				_, err := resource.Create(ctx, obj, metav1.CreateOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().ContentType)
+				assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Response)
 
-			_, err = resource.ApplyStatus(ctx, obj.GetName(), obj, metav1.ApplyOptions{FieldManager: "test", Force: true})
-			require.NoError(t, err)
-			assert.Equal(t, cbortest.WidgetsPath+"/new/status", srv.LastRequest().Path)
-			assert.Equal(t, string(types.ApplyYAMLPatchType), srv.LastRequest().ContentType)
-			assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Response)
-		})
-	}
+				_, err = resource.ApplyStatus(ctx, obj.GetName(), obj, metav1.ApplyOptions{FieldManager: "test", Force: true})
+				require.NoError(t, err)
+				assert.Equal(t, cbortest.WidgetsPath+"/new/status", srv.LastRequest().Path)
+				assert.Equal(t, string(types.ApplyYAMLPatchType), srv.LastRequest().ContentType)
+				assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Response)
+
+				stream, err := resource.Watch(ctx, metav1.ListOptions{})
+				require.NoError(t, err)
+
+				defer stream.Stop()
+
+				count := 0
+
+				for event := range stream.ResultChan() {
+					require.Equal(t, watch.Added, event.Type, event.Object)
+
+					count++
+				}
+
+				require.Equal(t, 3, count)
+				assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Response)
+			})
+		}
+	})
 }
