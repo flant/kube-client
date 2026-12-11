@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -309,7 +310,7 @@ func testRealCBORFallback(ctx context.Context, t *testing.T, cfg *rest.Config, n
 						Message:  http.StatusText(failure.code),
 					})
 					if err != nil {
-						return nil, err
+						return nil, fmt.Errorf("encode simulated SelfSubjectReview status: %w", err)
 					}
 
 					return &http.Response{

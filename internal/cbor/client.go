@@ -108,7 +108,7 @@ func NewClient(config *rest.Config) (*Client, error) {
 
 	rc, err := rest.UnversionedRESTClientFor(cfg)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create unversioned REST client: %w", err)
 	}
 
 	c := &Client{
@@ -127,7 +127,7 @@ func NewClient(config *rest.Config) (*Client, error) {
 func NewJSONClient(config *rest.Config) (dynamic.Interface, error) {
 	rc, err := rest.UnversionedRESTClientFor(dynamicJSONConfig(config))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create unversioned REST client: %w", err)
 	}
 
 	return dynamicClient{dynamic.New(rc)}, nil
@@ -205,12 +205,12 @@ func (c *Client) createReview(ctx context.Context, contentType string, annotatio
 		Body(body).
 		Do(ctx)
 	if err := result.Error(); err != nil {
-		return err
+		return fmt.Errorf("create SelfSubjectReview with %s: %w", contentType, err)
 	}
 
 	raw, err := result.Raw()
 	if err != nil {
-		return err
+		return fmt.Errorf("read SelfSubjectReview response: %w", err)
 	}
 
 	if !bytes.HasPrefix(raw, selfDescribedCBOR) {
@@ -243,11 +243,17 @@ func reviewBody(contentType string, annotations int) ([]byte, error) {
 		review.SetAnnotations(values)
 	}
 
+	var encoder runtime.Encoder = unstructured.UnstructuredJSONScheme
 	if contentType == runtime.ContentTypeCBOR {
-		return runtime.Encode(unstructuredEncoder, review)
+		encoder = unstructuredEncoder
 	}
 
-	return runtime.Encode(unstructured.UnstructuredJSONScheme, review)
+	body, err := runtime.Encode(encoder, review)
+	if err != nil {
+		return nil, fmt.Errorf("encode SelfSubjectReview as %s: %w", contentType, err)
+	}
+
+	return body, nil
 }
 
 // acceptCBOR asks for CBOR in the requests of the dynamic client once the API
@@ -386,7 +392,7 @@ func (t *bodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	_ = req.Body.Close()
 
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read JSON request body: %w", err)
 	}
 
 	cborBody, err := jsonToCBOR(jsonBody)
@@ -448,8 +454,13 @@ func withBody(req *http.Request, contentType string, body []byte) *http.Request 
 func jsonToCBOR(data []byte) ([]byte, error) {
 	obj, _, err := unstructured.UnstructuredJSONScheme.Decode(data, nil, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode JSON request body: %w", err)
 	}
 
-	return runtime.Encode(unstructuredEncoder, obj)
+	body, err := runtime.Encode(unstructuredEncoder, obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode request body as CBOR: %w", err)
+	}
+
+	return body, nil
 }

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
 	"k8s.io/client-go/dynamic"
@@ -41,12 +42,17 @@ func (c *Client) WithCBOR(enabled bool) {
 // supports CBOR, a JSON one otherwise.
 func (c *Client) newDynamicClient(config *rest.Config) (dynamic.Interface, error) {
 	if c.cborDisabled || c.acceptOnlyJSONContentType {
-		return internalcbor.NewJSONClient(config)
+		jsonClient, err := internalcbor.NewJSONClient(config)
+		if err != nil {
+			return nil, fmt.Errorf("create JSON dynamic client: %w", err)
+		}
+
+		return jsonClient, nil
 	}
 
 	cborClient, err := internalcbor.NewClient(config)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create CBOR dynamic client: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), internalcbor.ProbeTimeout)

@@ -42,7 +42,7 @@ type applyResource struct {
 func (r applyResource) Apply(ctx context.Context, name string, obj *unstructured.Unstructured, opts metav1.ApplyOptions, subresources ...string) (*unstructured.Unstructured, error) {
 	gates := features.FeatureGates()
 	if !gates.Enabled(features.ClientsAllowCBOR) || !gates.Enabled(features.ClientsPreferCBOR) {
-		return r.ResourceInterface.Apply(ctx, name, obj, opts, subresources...)
+		return r.ResourceInterface.Apply(ctx, name, obj, opts, subresources...) //nolint:wrapcheck // Preserve the dynamic client's API status errors.
 	}
 
 	if name == "" {
@@ -62,7 +62,7 @@ func (r applyResource) Apply(ctx context.Context, name string, obj *unstructured
 		return nil, fmt.Errorf("failed to marshal apply configuration: %w", err)
 	}
 
-	return r.Patch(ctx, name, types.ApplyYAMLPatchType, body, opts.ToPatchOptions(), subresources...)
+	return r.Patch(ctx, name, types.ApplyYAMLPatchType, body, opts.ToPatchOptions(), subresources...) //nolint:wrapcheck // Preserve the dynamic client's API status errors.
 }
 
 func (r applyResource) ApplyStatus(ctx context.Context, name string, obj *unstructured.Unstructured, opts metav1.ApplyOptions) (*unstructured.Unstructured, error) {

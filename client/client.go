@@ -232,7 +232,7 @@ func (c *Client) Init() error {
 	switch {
 	case c.restConfig != nil:
 		if c.restConfig.Host == "" {
-			return fmt.Errorf("rest config host can't be empty")
+			return errors.New("rest config host can't be empty")
 		}
 
 		// Copy so the caller's config is not changed by the settings applied below.
@@ -247,7 +247,7 @@ func (c *Client) Init() error {
 
 		if config == nil {
 			if outOfClusterErr == nil {
-				outOfClusterErr = fmt.Errorf("no kubernetes client config found")
+				outOfClusterErr = errors.New("no kubernetes client config found")
 			}
 
 			// An explicitly requested kubeconfig or context must fail loudly:
@@ -276,7 +276,7 @@ func (c *Client) Init() error {
 	}
 
 	if config == nil {
-		return fmt.Errorf("failed to initialize kubernetes client: no valid configuration found")
+		return errors.New("failed to initialize kubernetes client: no valid configuration found")
 	}
 
 	if c.acceptOnlyJSONContentType {
@@ -300,7 +300,7 @@ func (c *Client) Init() error {
 	c.Interface, err = kubernetes.NewForConfig(config)
 	if err != nil {
 		c.logger.Error("configuration problem", slog.String("error", err.Error()))
-		return err
+		return fmt.Errorf("create Kubernetes clientset: %w", err)
 	}
 
 	c.dynamicClient, err = c.newDynamicClient(config)
@@ -310,12 +310,12 @@ func (c *Client) Init() error {
 
 	c.apiExtClient, err = apixv1client.NewForConfig(config)
 	if err != nil {
-		return err
+		return fmt.Errorf("create API extensions client: %w", err)
 	}
 
 	c.metadataClient, err = metadata.NewForConfig(config)
 	if err != nil {
-		return err
+		return fmt.Errorf("create metadata client: %w", err)
 	}
 
 	internalmetrics.RegisterKubernetesClientMetrics(c.metricStorage, c.metricLabels, c.metricPrefix)
@@ -330,7 +330,7 @@ func (c *Client) Init() error {
 	if _, fd := os.LookupEnv(`FLANT_KUBE_CLIENT_IN_MEMORY_DISCOVERY_CACHE`); fd {
 		discovery, err := discovery.NewDiscoveryClientForConfig(config)
 		if err != nil {
-			return err
+			return fmt.Errorf("create in-memory discovery client: %w", err)
 		}
 
 		c.cachedDiscovery = memory.NewMemCacheClient(discovery)
@@ -367,7 +367,7 @@ func newDiskCachedDiscovery(config *rest.Config) (*disk.CachedDiscoveryClient, e
 	})
 
 	if diskCacheDirsErr != nil {
-		return nil, diskCacheDirsErr
+		return nil, fmt.Errorf("create discovery cache directories: %w", diskCacheDirsErr)
 	}
 
 	// Discovery files are not keyed by host, so each API server gets its own
@@ -376,7 +376,7 @@ func newDiskCachedDiscovery(config *rest.Config) (*disk.CachedDiscoveryClient, e
 
 	cachedDiscovery, err := disk.NewCachedDiscoveryClientForConfig(config, discoveryDir, diskCacheHTTP, 10*time.Minute)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create disk-cached discovery client: %w", err)
 	}
 
 	return cachedDiscovery, nil
@@ -428,7 +428,7 @@ func fileExists(path string) (bool, error) {
 			return false, nil
 		}
 
-		return false, err
+		return false, fmt.Errorf("stat %q: %w", path, err)
 	}
 
 	return true, nil
@@ -520,7 +520,7 @@ func (c *Client) serverResourcesForGroupVersion(apiVersion string) (*metav1.APIR
 
 	list, err := c.Discovery().ServerResourcesForGroupVersion(gv.String())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("discover resources for %s: %w", gv, err)
 	}
 
 	if list == nil {

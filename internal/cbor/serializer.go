@@ -148,7 +148,7 @@ func (s *serializer) Decode(data []byte, gvk *schema.GroupVersionKind, into runt
 	if into != nil {
 		types, _, err := s.typer.ObjectKinds(into)
 		if err != nil {
-			return nil, actual, err
+			return nil, actual, err //nolint:wrapcheck // Preserve the error type for runtime.IsNotRegisteredError.
 		}
 
 		*actual = gvkWithDefaults(*actual, types[0])
@@ -160,17 +160,15 @@ func (s *serializer) Decode(data []byte, gvk *schema.GroupVersionKind, into runt
 
 	obj, err := runtime.UseOrCreateObject(s.typer, s.creator, *actual, into)
 	if err != nil {
-		return nil, actual, err
+		return nil, actual, err //nolint:wrapcheck // Preserve the error type for runtime.IsNotRegisteredError.
 	}
 
 	if u, ok := obj.(runtime.Unstructured); ok {
-		err = decodeUnstructured(data, u)
-	} else {
-		err = decodeMode.Unmarshal(data, obj)
-	}
-
-	if err != nil {
-		return nil, actual, err
+		if err := decodeUnstructured(data, u); err != nil {
+			return nil, actual, err
+		}
+	} else if err := decodeMode.Unmarshal(data, obj); err != nil {
+		return nil, actual, fmt.Errorf("decode CBOR object %s: %w", actual, err)
 	}
 
 	return obj, actual, nil
@@ -181,7 +179,7 @@ func (s *serializer) Decode(data []byte, gvk *schema.GroupVersionKind, into runt
 func decodeUnstructured(data []byte, u runtime.Unstructured) error {
 	var content map[string]any
 	if err := decodeMode.Unmarshal(data, &content); err != nil {
-		return err
+		return fmt.Errorf("decode unstructured CBOR object: %w", err)
 	}
 
 	if list, ok := u.(*unstructured.UnstructuredList); ok {
@@ -247,11 +245,11 @@ func interpret(data []byte) (*schema.GroupVersionKind, error) {
 
 func checkKind(gvk schema.GroupVersionKind, data []byte) error {
 	if gvk.Kind == "" {
-		return runtime.NewMissingKindErr(diagnose(data))
+		return runtime.NewMissingKindErr(diagnose(data)) //nolint:wrapcheck // runtime.IsMissingKind checks the concrete type.
 	}
 
 	if gvk.Version == "" {
-		return runtime.NewMissingVersionErr(diagnose(data))
+		return runtime.NewMissingVersionErr(diagnose(data)) //nolint:wrapcheck // runtime.IsMissingVersion checks the concrete type.
 	}
 
 	return nil
@@ -318,7 +316,7 @@ func (unstructuredTyper) ObjectKinds(obj runtime.Object) ([]schema.GroupVersionK
 		return []schema.GroupVersionKind{obj.GetObjectKind().GroupVersionKind()}, false, nil
 	}
 
-	return nil, false, err
+	return nil, false, err //nolint:wrapcheck // Preserve the error type for runtime.IsNotRegisteredError.
 }
 
 func (unstructuredTyper) Recognizes(schema.GroupVersionKind) bool {
@@ -346,7 +344,7 @@ func (r *streamFrameReader) Read(dst []byte) (int, error) {
 	if len(frame) == 0 {
 		raw := fxcbor.RawMessage(dst[:0:len(dst)])
 		if err := r.decoder.Decode(&raw); err != nil {
-			return 0, err
+			return 0, err //nolint:wrapcheck // Watch compares io.EOF and io.ErrUnexpectedEOF directly.
 		}
 
 		frame = raw

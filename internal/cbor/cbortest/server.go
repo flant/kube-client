@@ -3,6 +3,7 @@ package cbortest
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -326,17 +327,23 @@ func writeWatchEvent(w http.ResponseWriter, mediaType, eventType string, obj run
 
 	event := &metav1.WatchEvent{Type: eventType, Object: runtime.RawExtension{Raw: raw}}
 	if mediaType == runtime.ContentTypeJSON {
-		return json.NewEncoder(w).Encode(event)
+		if err := json.NewEncoder(w).Encode(event); err != nil {
+			return fmt.Errorf("write JSON watch event: %w", err)
+		}
+
+		return nil
 	}
 
 	frame, err := runtime.Encode(eventEncoder, event)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode CBOR watch event: %w", err)
 	}
 
-	_, err = w.Write(frame)
+	if _, err := w.Write(frame); err != nil {
+		return fmt.Errorf("write CBOR watch event: %w", err)
+	}
 
-	return err
+	return nil
 }
 
 func write(w http.ResponseWriter, mediaType string, status int, obj runtime.Object) (string, int) {
@@ -375,11 +382,17 @@ func writeStatus(w http.ResponseWriter, mediaType string, code int) (string, int
 }
 
 func encode(mediaType string, obj runtime.Object) ([]byte, error) {
+	var encoder runtime.Encoder = unstructured.UnstructuredJSONScheme
 	if mediaType == runtime.ContentTypeCBOR {
-		return runtime.Encode(objectEncoder, obj)
+		encoder = objectEncoder
 	}
 
-	return runtime.Encode(unstructured.UnstructuredJSONScheme, obj)
+	body, err := runtime.Encode(encoder, obj)
+	if err != nil {
+		return nil, fmt.Errorf("encode test response as %s: %w", mediaType, err)
+	}
+
+	return body, nil
 }
 
 // widgetList returns a list whose items, like those of typed lists, have no kind.
