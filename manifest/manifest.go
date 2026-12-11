@@ -34,7 +34,7 @@ func NewFromYAML(yamlOrJson string) (Manifest, error) {
 
 	err := yaml.Unmarshal([]byte(yamlOrJson), &m)
 	if err != nil {
-		return Manifest{}, err
+		return Manifest{}, fmt.Errorf("decode Kubernetes manifest: %w", err)
 	}
 
 	return m, nil

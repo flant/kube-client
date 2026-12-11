@@ -12,14 +12,15 @@ linters:
     - gochecknoinits
     - gocritic
     - goprintffuncname
-
     - govet
+    - inamedparam
     - ineffassign
     - makezero
     - misspell
     - musttag
     - nonamedreturns
     - nolintlint
+    - perfsprint
     - prealloc
     - revive
     - sloglint
@@ -28,6 +29,7 @@ linters:
     - unparam
     - unused
     - usestdlibvars
+    - wrapcheck
     - wsl_v5
     - whitespace
   settings:
@@ -74,6 +76,16 @@ linters:
         - time
       # Enforce putting arguments on separate lines.
       args-on-sep-lines: false
+    wrapcheck:
+      extra-ignore-sigs:
+        # Forward errors unchanged through the transport and singleflight adapters.
+        - 'func (net/http.RoundTripper).RoundTrip('
+        - 'func (*golang.org/x/sync/singleflight.Group).Do('
+        # client-go checks ErrGroupDiscoveryFailed with a direct type assertion.
+        - 'func (k8s.io/client-go/discovery.ServerResourcesInterface).ServerPreferredResources('
+        - 'func (k8s.io/client-go/discovery.ServerResourcesInterface).ServerGroupsAndResources('
+        - 'func k8s.io/client-go/discovery.ServerPreferredResources('
+        - 'func k8s.io/client-go/discovery.ServerGroupsAndResources('
   exclusions:
     generated: lax
     presets:

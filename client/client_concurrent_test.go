@@ -1,7 +1,7 @@
 package client
 
 import (
-	"fmt"
+	"errors"
 	"sync"
 	"testing"
 
@@ -219,7 +219,7 @@ type erroringDiscovery struct {
 }
 
 func (d *erroringDiscovery) ServerResourcesForGroupVersion(_ string) (*metav1.APIResourceList, error) {
-	return nil, fmt.Errorf("the server could not find the requested resource")
+	return nil, errors.New("the server could not find the requested resource")
 }
 
 // TestAPIResourceListTypedNilNoPanic verifies that when the discovery backend
