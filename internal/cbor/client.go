@@ -11,8 +11,10 @@
 package cbor
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +28,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	apicbor "k8s.io/apimachinery/pkg/runtime/serializer/cbor"
@@ -115,7 +118,7 @@ func NewClient(config *rest.Config) (*Client, error) {
 			next:       rt,
 			support:    support,
 			pathPrefix: strings.TrimSuffix(path.Clean("/"+baseURL.Path), "/"),
-			retryAfter: make(map[string]time.Time),
+			fallbacks:  make(map[string]writeFallback),
 			now:        time.Now,
 		}
 	})
@@ -168,8 +171,8 @@ func (c *Client) ProbeOnUse(report func(Support, error)) {
 // Probe asks the API server what it can do with CBOR and switches c to it. It
 // creates up to two SelfSubjectReviews.
 //
-// An API server without CBOR answers 406 or 415, which is not an error; an
-// error means the API server could not be asked.
+// A 406 rejects CBOR responses. A 400 or 415 on a CBOR body is checked
+// again with a JSON body to detect whether CBOR responses are supported.
 func (c *Client) Probe(ctx context.Context) (Support, error) {
 	// API servers before v1.36 reject this body with 400: their CBOR decoder
 	// accepts at most 1024 entries in a map.
@@ -180,10 +183,10 @@ func (c *Client) Probe(ctx context.Context) (Support, error) {
 		c.support.Store(int32(ResponsesAndRequests))
 
 		return ResponsesAndRequests, nil
-	case apierrors.IsNotAcceptable(err), apierrors.IsUnsupportedMediaType(err):
+	case apierrors.IsNotAcceptable(err):
 		c.support.Store(int32(None))
 		return None, nil
-	case !apierrors.IsBadRequest(err):
+	case !apierrors.IsBadRequest(err) && !apierrors.IsUnsupportedMediaType(err):
 		return None, err
 	}
 
@@ -213,6 +216,10 @@ func (c *Client) createReview(ctx context.Context, contentType string, annotatio
 
 	result := c.rest.Post().
 		AbsPath(selfSubjectReviewPath).
+		// The retrier already limits probe frequency and concurrency. Keep
+		// probes out of the resource requests' rate budget.
+		Throttle(nil).
+		MaxRetries(0).
 		SetHeader("Content-Type", contentType).
 		SetHeader("Accept", runtime.ContentTypeCBOR).
 		Body(body).
@@ -397,20 +404,22 @@ func (r *retrier) run() {
 // while enabled: client-go writes CBOR bodies only while its feature gate is
 // on.
 //
-// If the API server rejects a CBOR body with 415 Unsupported Media Type or
-// 400 Bad Request, it has not applied the request, so the request is sent
-// again in JSON. A 415 disables CBOR bodies for the affected API group/version
-// temporarily. A 400 does so only if the JSON retry succeeds. A 400 only to CBOR comes, for
-// example, from an API server before v1.36 behind the same address as a newer
-// one, during an upgrade.
+// A 415 or a recognized CBOR decoder limit error triggers a JSON retry.
+// A 415, or a successful retry after a decoder limit error, starts a cooldown
+// for the API group/version. One request tests CBOR again after the cooldown.
 type bodyTransport struct {
 	next       http.RoundTripper
 	support    *atomic.Int32
 	pathPrefix string
 	now        func() time.Time
 
-	mu         sync.Mutex
-	retryAfter map[string]time.Time
+	mu        sync.Mutex
+	fallbacks map[string]writeFallback
+}
+
+type writeFallback struct {
+	retryAfter time.Time
+	checking   bool
 }
 
 func (t *bodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -424,8 +433,19 @@ func (t *bodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	scope := apiGroupVersion(resourcePath)
-	if scope == "" || !t.canSendCBOR(scope) {
+	if scope == "" {
 		return t.next.RoundTrip(req)
+	}
+
+	allowed, trial := t.beginCBORWrite(scope)
+	if !allowed {
+		return t.next.RoundTrip(req)
+	}
+
+	confirmed := false
+
+	if trial {
+		defer func() { t.finishCBORTrial(scope, confirmed) }()
 	}
 
 	jsonBody, err := io.ReadAll(req.Body)
@@ -443,16 +463,24 @@ func (t *bodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	resp, err := t.next.RoundTrip(withBody(req, runtime.ContentTypeCBOR, cborBody))
-	if err != nil || (resp.StatusCode != http.StatusUnsupportedMediaType && resp.StatusCode != http.StatusBadRequest) {
+	if err != nil {
 		return resp, err
 	}
 
-	if resp.StatusCode == http.StatusUnsupportedMediaType {
+	confirmed = resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices
+
+	switch {
+	case resp.StatusCode == http.StatusUnsupportedMediaType:
 		t.deferCBOR(scope)
+	case resp.StatusCode == http.StatusBadRequest && isCBORLimitError(resp):
+	default:
+		return resp, nil
 	}
 
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
+	if resp.Body != nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
 
 	retry, err := t.next.RoundTrip(withBody(req, runtime.ContentTypeJSON, jsonBody))
 	if resp.StatusCode == http.StatusBadRequest && err == nil && retry.StatusCode >= http.StatusOK && retry.StatusCode < http.StatusMultipleChoices {
@@ -460,6 +488,52 @@ func (t *bodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	return retry, err
+}
+
+type bufferedResponseBody struct {
+	*bufio.Reader
+	io.Closer
+}
+
+// isCBORLimitError matches the Kubernetes decoding error emitted by older
+// servers when their CBOR decoder rejects a body before applying the write.
+// Preserve the response for client-go when the status is unrelated.
+func isCBORLimitError(resp *http.Response) bool {
+	const maxStatusSize = 16 << 10
+
+	if resp.Body == nil || resp.ContentLength > maxStatusSize {
+		return false
+	}
+
+	var unmarshal func([]byte, any) error
+
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	switch mediaType {
+	case runtime.ContentTypeJSON:
+		unmarshal = json.Unmarshal
+	case runtime.ContentTypeCBOR:
+		unmarshal = decodeMode.Unmarshal
+	default:
+		return false
+	}
+
+	reader := bufio.NewReaderSize(resp.Body, maxStatusSize+1)
+	resp.Body = &bufferedResponseBody{Reader: reader, Closer: resp.Body}
+
+	data, err := reader.Peek(maxStatusSize + 1)
+	if err != io.EOF {
+		return false
+	}
+
+	var status metav1.Status
+	if err := unmarshal(data, &status); err != nil || status.Kind != "Status" || status.Reason != metav1.StatusReasonBadRequest {
+		return false
+	}
+
+	prefix, _, ok := strings.Cut(status.Message, ": cbor: exceeded max ")
+
+	return ok && (strings.HasPrefix(prefix, "the object provided is unrecognized (must be of type ") ||
+		strings.Contains(prefix, " cannot be handled as a "))
 }
 
 // apiGroupVersion returns the API prefix through the version, without the
@@ -476,29 +550,48 @@ func apiGroupVersion(requestPath string) string {
 	}
 }
 
-func (t *bodyTransport) canSendCBOR(scope string) bool {
+// beginCBORWrite reports whether to send CBOR and whether this write is the
+// one allowed to try CBOR after an expired cooldown.
+func (t *bodyTransport) beginCBORWrite(scope string) (bool, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	until, ok := t.retryAfter[scope]
+	fallback, ok := t.fallbacks[scope]
 	if !ok {
-		return true
+		return true, false
 	}
 
-	if t.now().Before(until) {
-		return false
+	if fallback.checking || t.now().Before(fallback.retryAfter) {
+		return false, false
 	}
 
-	delete(t.retryAfter, scope)
+	fallback.checking = true
+	t.fallbacks[scope] = fallback
 
-	return true
+	return true, true
+}
+
+func (t *bodyTransport) finishCBORTrial(scope string, confirmed bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if !t.fallbacks[scope].checking {
+		return
+	}
+
+	if confirmed {
+		delete(t.fallbacks, scope)
+		return
+	}
+
+	t.fallbacks[scope] = writeFallback{retryAfter: t.now().Add(writeFallbackTTL)}
 }
 
 func (t *bodyTransport) deferCBOR(scope string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	t.retryAfter[scope] = t.now().Add(writeFallbackTTL)
+	t.fallbacks[scope] = writeFallback{retryAfter: t.now().Add(writeFallbackTTL)}
 }
 
 func isJSONWrite(req *http.Request) bool {

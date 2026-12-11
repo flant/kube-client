@@ -23,10 +23,11 @@ import (
 // again after 5 minutes so the client can switch after a cluster upgrade.
 // Checks only run while the dynamic client is being used.
 //
-// If the API server drops CBOR later, it answers in JSON, and a CBOR body it
-// rejects (415 or 400) is sent again in JSON. After a 415 or a successful
-// JSON retry following a 400, that API group and version use JSON for
-// writes for 5 minutes before trying CBOR again.
+// If the API server rejects a CBOR body with 415 or a recognized CBOR
+// decoder limit error, the request is sent again in JSON. A 415, or a
+// successful JSON retry following a decoder limit error, puts that API
+// group and version on JSON for writes for 5 minutes. One write tries CBOR
+// when the cooldown expires.
 //
 // CBOR works with client-go v0.32 and later and does not use the process-wide
 // CBOR feature gates of client-go, so other clients in the process are not

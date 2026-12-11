@@ -29,6 +29,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/utils/ptr"
 
 	"github.com/flant/kube-client/internal/cbor/cbortest"
 )
@@ -198,6 +199,12 @@ func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config
 	switch {
 	case !enabled:
 		require.Contains(t, []int{http.StatusNotAcceptable, http.StatusUnsupportedMediaType}, probe.status)
+
+		if probe.status == http.StatusUnsupportedMediaType {
+			fallback := waitForCBORProbe(ctx, t, probes)
+			require.Equal(t, runtime.ContentTypeJSON, fallback.request)
+			require.Equal(t, http.StatusNotAcceptable, fallback.status)
+		}
 	case !largeBodies:
 		require.Equal(t, http.StatusBadRequest, probe.status)
 
@@ -246,16 +253,25 @@ func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config
 	require.Equal(t, writeType, creation.request)
 	require.Equal(t, readType, creation.response)
 
-	select {
-	case event := <-stream.ResultChan():
-		require.Equal(t, watch.Added, event.Type, event.Object)
+	require.Equal(t, created, readCBORWatchEvent(ctx, t, stream, watch.Added))
+	stream.Stop()
 
-		watched, ok := event.Object.(*unstructured.Unstructured)
-		require.True(t, ok, "unexpected watch object %T", event.Object)
-		require.Equal(t, created, watched)
-	case <-ctx.Done():
-		t.Fatal("real kube-apiserver did not send an ADDED event")
-	}
+	watchList, err := cms.Watch(ctx, metav1.ListOptions{
+		FieldSelector:        "metadata.name=" + created.GetName(),
+		SendInitialEvents:    ptr.To(true),
+		AllowWatchBookmarks:  true,
+		ResourceVersionMatch: metav1.ResourceVersionMatchNotOlderThan,
+	})
+	require.NoError(t, err)
+	require.Equal(t, watchType, (<-exchanges).response)
+
+	defer watchList.Stop()
+
+	require.Equal(t, created, readCBORWatchEvent(ctx, t, watchList, watch.Added))
+
+	bookmark := readCBORWatchEvent(ctx, t, watchList, watch.Bookmark)
+	require.NotEmpty(t, bookmark.GetResourceVersion())
+	require.Equal(t, "true", bookmark.GetAnnotations()[metav1.InitialEventsAnnotationKey])
 
 	require.NoError(t, unstructured.SetNestedField(created.Object, "after", "data", "value"))
 
@@ -265,6 +281,7 @@ func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config
 	update := <-exchanges
 	require.Equal(t, writeType, update.request)
 	require.Equal(t, readType, update.response)
+	require.Equal(t, updated, readCBORWatchEvent(ctx, t, watchList, watch.Modified))
 
 	fetched, err := cms.Get(ctx, updated.GetName(), metav1.GetOptions{})
 	require.NoError(t, err)
@@ -284,6 +301,25 @@ func waitForCBORProbe(ctx context.Context, t *testing.T, probes <-chan cborTestE
 		t.Fatal("dynamic client did not probe for CBOR")
 
 		return cborTestExchange{}
+	}
+}
+
+func readCBORWatchEvent(ctx context.Context, t *testing.T, stream watch.Interface, eventType watch.EventType) *unstructured.Unstructured {
+	t.Helper()
+
+	select {
+	case event, open := <-stream.ResultChan():
+		require.True(t, open, "watch closed before %s", eventType)
+		require.Equal(t, eventType, event.Type, event.Object)
+
+		obj, ok := event.Object.(*unstructured.Unstructured)
+		require.True(t, ok, "unexpected watch object %T", event.Object)
+
+		return obj
+	case <-ctx.Done():
+		t.Fatalf("real kube-apiserver did not send a %s event", eventType)
+
+		return nil
 	}
 }
 

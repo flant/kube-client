@@ -251,7 +251,8 @@ func writeObject(w http.ResponseWriter, r *http.Request, mediaType string, cbor,
 
 		var content map[string]any
 		if err := mode.Unmarshal(data, &content); err != nil {
-			return writeStatus(w, mediaType, http.StatusBadRequest)
+			return writeStatusMessage(w, mediaType, http.StatusBadRequest,
+				"the object provided is unrecognized (must be of type Widget): "+err.Error())
 		}
 
 		obj.Object = content
@@ -260,7 +261,7 @@ func writeObject(w http.ResponseWriter, r *http.Request, mediaType string, cbor,
 	}
 
 	// A request that is wrong in any format.
-	if obj.GetName() == BadRequestName {
+	if obj.GetName() == BadRequestName || obj.GetGenerateName() == BadRequestName+"-" {
 		return writeStatus(w, mediaType, http.StatusBadRequest)
 	}
 
@@ -362,6 +363,10 @@ func write(w http.ResponseWriter, mediaType string, status int, obj runtime.Obje
 
 // writeStatus answers with a Status, as kube-apiserver answers errors.
 func writeStatus(w http.ResponseWriter, mediaType string, code int) (string, int) {
+	return writeStatusMessage(w, mediaType, code, http.StatusText(code))
+}
+
+func writeStatusMessage(w http.ResponseWriter, mediaType string, code int, message string) (string, int) {
 	reasons := map[int]metav1.StatusReason{
 		http.StatusBadRequest:           metav1.StatusReasonBadRequest,
 		http.StatusNotFound:             metav1.StatusReasonNotFound,
@@ -374,7 +379,7 @@ func writeStatus(w http.ResponseWriter, mediaType string, code int) (string, int
 		"apiVersion": "v1",
 		"kind":       "Status",
 		"status":     metav1.StatusFailure,
-		"message":    http.StatusText(code),
+		"message":    message,
 		"reason":     string(reasons[code]),
 		"code":       int64(code),
 	}})

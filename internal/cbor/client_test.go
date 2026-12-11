@@ -2,6 +2,8 @@ package cbor
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +25,7 @@ import (
 	"k8s.io/client-go/features"
 	featuretesting "k8s.io/client-go/features/testing"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/flowcontrol"
 
 	"github.com/flant/kube-client/internal/cbor/cbortest"
 )
@@ -93,6 +96,98 @@ func TestProbeReportsServerThatCannotBeAsked(t *testing.T) {
 	support, err := newClient(t, srv.URL).Probe(context.Background())
 	require.Error(t, err)
 	assert.Equal(t, None, support)
+}
+
+func TestProbeKeepsCBORReadsWhenProxyRejectsCBORBodies(t *testing.T) {
+	srv := cbortest.NewServer(t)
+	srv.SetCBOR(true)
+
+	config := &rest.Config{Host: srv.URL}
+	config.Wrap(func(next http.RoundTripper) http.RoundTripper {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == cbortest.SelfSubjectReviewPath && req.Header.Get("Content-Type") == runtime.ContentTypeCBOR {
+				_ = req.Body.Close()
+
+				return &http.Response{StatusCode: http.StatusUnsupportedMediaType, Body: http.NoBody, Request: req}, nil
+			}
+
+			return next.RoundTrip(req)
+		})
+	})
+
+	c, err := NewClient(config)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	support, err := c.Probe(ctx)
+	require.NoError(t, err)
+	require.Equal(t, Responses, support)
+	assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().ContentType)
+	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().Response)
+
+	_, err = widgets(c).Create(ctx, newWidget("new", nil), metav1.CreateOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().ContentType)
+	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().Response)
+}
+
+type foregroundRequestKey struct{}
+
+type waitForProbeRateLimiter struct {
+	flowcontrol.RateLimiter
+	probeSent <-chan struct{}
+}
+
+func (l waitForProbeRateLimiter) Wait(ctx context.Context) error {
+	if ctx.Value(foregroundRequestKey{}) != nil {
+		select {
+		case <-l.probeSent:
+		case <-ctx.Done():
+			return fmt.Errorf("wait for the CBOR probe: %w", ctx.Err())
+		}
+	}
+
+	return l.RateLimiter.Wait(ctx) //nolint:wrapcheck // Preserve the limiter's errors.
+}
+
+func TestProbeDoesNotConsumeTheFirstResourceRequestsToken(t *testing.T) {
+	srv := cbortest.NewServer(t)
+	srv.SetCBOR(true)
+
+	probeSent := make(chan struct{})
+	config := &rest.Config{
+		Host:        srv.URL,
+		RateLimiter: waitForProbeRateLimiter{flowcontrol.NewTokenBucketRateLimiter(0.1, 1), probeSent},
+	}
+	config.Wrap(func(next http.RoundTripper) http.RoundTripper {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == cbortest.SelfSubjectReviewPath {
+				close(probeSent)
+			}
+
+			return next.RoundTrip(req)
+		})
+	})
+
+	c, err := NewClient(config)
+	require.NoError(t, err)
+
+	probeDone := make(chan error, 1)
+
+	c.ProbeOnUse(func(_ Support, err error) { probeDone <- err })
+
+	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), foregroundRequestKey{}, true), 5*time.Second)
+	defer cancel()
+
+	_, err = widgets(c).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+
+	select {
+	case err := <-probeDone:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("CBOR probe did not finish")
+	}
 }
 
 // apimachinery before v0.36 cannot decode a list of more than 1024 objects.
@@ -427,7 +522,7 @@ func TestCreateFallsBackToJSONOnOlderAPIServer(t *testing.T) {
 }
 
 // A request that is wrong in any format must not turn CBOR bodies off.
-func TestBadRequestKeepsCBORBodies(t *testing.T) {
+func TestValidationBadRequestDoesNotRetryGeneratedName(t *testing.T) {
 	ctx := context.Background()
 
 	srv := cbortest.NewServer(t)
@@ -435,13 +530,17 @@ func TestBadRequestKeepsCBORBodies(t *testing.T) {
 
 	c := probedClient(t, srv)
 
-	_, err := widgets(c).Create(ctx, newWidget(cbortest.BadRequestName, nil), metav1.CreateOptions{})
-	assert.True(t, apierrors.IsBadRequest(err), err)
+	obj := newWidget("", nil)
+	obj.SetGenerateName(cbortest.BadRequestName + "-")
 
-	rejected, repeated := lastTwo(srv)
+	_, err := widgets(c).Create(ctx, obj, metav1.CreateOptions{})
+	assert.True(t, apierrors.IsBadRequest(err), err)
+	assert.Contains(t, err.Error(), http.StatusText(http.StatusBadRequest))
+
+	rejected := srv.LastRequest()
 	assert.Equal(t, runtime.ContentTypeCBOR, rejected.ContentType)
-	assert.Equal(t, runtime.ContentTypeJSON, repeated.ContentType)
-	assert.Equal(t, http.StatusBadRequest, repeated.Status)
+	assert.Equal(t, http.StatusBadRequest, rejected.Status)
+	assert.Equal(t, 1, srv.RequestsTo(cbortest.WidgetsPath))
 
 	_, err = widgets(c).Create(ctx, newWidget("good", nil), metav1.CreateOptions{})
 	require.NoError(t, err)
@@ -465,9 +564,9 @@ func TestTransientJSONRetryErrorKeepsCBORBodies(t *testing.T) {
 			var contentTypes []string
 
 			transport := bodyTransport{
-				support:    support,
-				retryAfter: make(map[string]time.Time),
-				now:        time.Now,
+				support:   support,
+				fallbacks: make(map[string]writeFallback),
+				now:       time.Now,
 				next: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					defer req.Body.Close()
 
@@ -476,7 +575,14 @@ func TestTransientJSONRetryErrorKeepsCBORBodies(t *testing.T) {
 					code := statuses[len(contentTypes)]
 					contentTypes = append(contentTypes, req.Header.Get("Content-Type"))
 
-					return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+					resp := &http.Response{StatusCode: code, Body: http.NoBody}
+					if code == http.StatusBadRequest {
+						resp.Header = http.Header{"Content-Type": []string{runtime.ContentTypeJSON}}
+						resp.Body = io.NopCloser(strings.NewReader(`{"kind":"Status","apiVersion":"v1","reason":"BadRequest",
+							"message":"Widget in version \"v1\" cannot be handled as a Widget: cbor: exceeded max nested level 64","code":400}`))
+					}
+
+					return resp, nil
 				}),
 			}
 
@@ -509,7 +615,7 @@ func TestWriteFallbackIsScopedToAPIGroupVersionAndExpires(t *testing.T) {
 	transport := bodyTransport{
 		support:    support,
 		pathPrefix: prefix,
-		retryAfter: make(map[string]time.Time),
+		fallbacks:  make(map[string]writeFallback),
 		now:        func() time.Time { return now },
 		next: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			defer req.Body.Close()
@@ -553,6 +659,87 @@ func TestWriteFallbackIsScopedToAPIGroupVersionAndExpires(t *testing.T) {
 		runtime.ContentTypeJSON, runtime.ContentTypeCBOR,
 		runtime.ContentTypeCBOR, runtime.ContentTypeCBOR,
 	}, contentTypes)
+}
+
+func TestOnlyOneWriteTriesCBORAfterCooldown(t *testing.T) {
+	const scope = "apis/example.com/v1"
+
+	now := time.Now()
+	support := &atomic.Int32{}
+	support.Store(int32(ResponsesAndRequests))
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+
+	var cborRequests atomic.Int32
+
+	transport := bodyTransport{
+		support:   support,
+		fallbacks: map[string]writeFallback{scope: {retryAfter: now}},
+		now:       func() time.Time { return now },
+		next: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			_ = req.Body.Close()
+
+			if req.Header.Get("Content-Type") == runtime.ContentTypeCBOR {
+				if cborRequests.Add(1) == 1 {
+					close(started)
+				}
+
+				select {
+				case <-release:
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+
+				return &http.Response{StatusCode: http.StatusUnsupportedMediaType, Body: http.NoBody}, nil
+			}
+
+			return &http.Response{StatusCode: http.StatusCreated, Body: http.NoBody}, nil
+		}),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	send := func() error {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, cbortest.WidgetsPath,
+			strings.NewReader(`{"apiVersion":"example.com/v1","kind":"Widget"}`))
+		req.Header.Set("Accept", acceptHeader)
+		req.Header.Set("Content-Type", runtime.ContentTypeJSON)
+
+		resp, err := transport.RoundTrip(req)
+		if err != nil {
+			return fmt.Errorf("send test write: %w", err)
+		}
+
+		if err := resp.Body.Close(); err != nil {
+			return fmt.Errorf("close test response: %w", err)
+		}
+
+		if resp.StatusCode != http.StatusCreated {
+			return fmt.Errorf("expected 201, got %d", resp.StatusCode)
+		}
+
+		return nil
+	}
+
+	go func() { done <- send() }()
+
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("CBOR trial did not start")
+	}
+
+	for range 8 {
+		require.NoError(t, send(), "writes should continue while the CBOR trial runs")
+	}
+
+	close(release)
+	require.NoError(t, <-done)
+	require.NoError(t, send(), "writes should remain on JSON after a failed trial")
+	assert.Equal(t, int32(1), cborRequests.Load())
 }
 
 // probeOnUse plans calls of Probe without waiting between them and returns
