@@ -43,7 +43,7 @@ func listWidgets(t *testing.T, c *Client) {
 	require.NoError(t, err)
 }
 
-func TestInitSwitchesToCBORWhenTheAPIServerSupportsIt(t *testing.T) {
+func TestDynamicUseSwitchesToCBORWhenTheAPIServerSupportsIt(t *testing.T) {
 	srv := cbortest.NewServer(t)
 	srv.SetCBOR(true)
 
@@ -51,15 +51,23 @@ func TestInitSwitchesToCBORWhenTheAPIServerSupportsIt(t *testing.T) {
 	allowed := gates.Enabled(features.ClientsAllowCBOR)
 	preferred := gates.Enabled(features.ClientsPreferCBOR)
 
-	listWidgets(t, initClient(t, srv))
+	c := initClient(t, srv)
+	require.Empty(t, srv.Requests(), "Init must not make any requests")
 
-	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().Response)
+	widgets := c.Dynamic().Resource(cbortest.Widgets).Namespace("default")
+
+	require.Eventually(t, func() bool {
+		_, err := widgets.List(context.Background(), metav1.ListOptions{})
+		last := srv.LastRequest()
+
+		return err == nil && last.Path == cbortest.WidgetsPath && last.Response == runtime.ContentTypeCBOR
+	}, 5*time.Second, 10*time.Millisecond)
 	// Other clients of the process must stay as they are.
 	assert.Equal(t, allowed, features.FeatureGates().Enabled(features.ClientsAllowCBOR))
 	assert.Equal(t, preferred, features.FeatureGates().Enabled(features.ClientsPreferCBOR))
 }
 
-func TestInitAsksAgainWhenTheAPIServerWasUnavailable(t *testing.T) {
+func TestDynamicUseAsksAgainWhenTheAPIServerWasUnavailable(t *testing.T) {
 	t.Cleanup(internalcbor.SetRetryIntervals(time.Nanosecond, time.Nanosecond))
 
 	srv := cbortest.NewServer(t)
@@ -68,6 +76,12 @@ func TestInitAsksAgainWhenTheAPIServerWasUnavailable(t *testing.T) {
 
 	c := initClient(t, srv)
 	widgets := c.Dynamic().Resource(cbortest.Widgets).Namespace("default")
+
+	_, err := widgets.List(context.Background(), metav1.ListOptions{})
+	require.Error(t, err)
+	require.Eventually(t, func() bool {
+		return srv.RequestsTo(cbortest.SelfSubjectReviewPath) > 0
+	}, 5*time.Second, 10*time.Millisecond)
 
 	srv.SetUnavailable(false)
 
@@ -79,13 +93,19 @@ func TestInitAsksAgainWhenTheAPIServerWasUnavailable(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "the dynamic client must switch to CBOR")
 }
 
-func TestInitKeepsJSONWhenTheAPIServerHasNoCBOR(t *testing.T) {
+func TestDynamicUseKeepsJSONWhenTheAPIServerHasNoCBOR(t *testing.T) {
 	featuretesting.SetFeatureDuringTest(t, features.ClientsAllowCBOR, true)
 	featuretesting.SetFeatureDuringTest(t, features.ClientsPreferCBOR, true)
 
 	srv := cbortest.NewServer(t)
 
-	listWidgets(t, initClient(t, srv))
+	c := initClient(t, srv)
+	listWidgets(t, c)
+	require.Eventually(t, func() bool {
+		return srv.RequestsTo(cbortest.SelfSubjectReviewPath) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	listWidgets(t, c)
 
 	assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Accept)
 }

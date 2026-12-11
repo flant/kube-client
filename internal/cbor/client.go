@@ -18,7 +18,9 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"path"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,8 +48,10 @@ const (
 	ResponsesAndRequests
 )
 
-// ProbeTimeout bounds one call of Probe that ProbeLater makes.
-const ProbeTimeout = 5 * time.Second
+const (
+	probeTimeout     = 5 * time.Second
+	writeFallbackTTL = 5 * time.Minute
+)
 
 // Intervals between the calls of Probe that ProbeLater makes.
 var (
@@ -55,8 +59,8 @@ var (
 	retryMaxInterval = 5 * time.Minute
 )
 
-// SetRetryIntervals changes the intervals between the calls of Probe that
-// ProbeLater makes, for clients created after it, and returns a function that
+// SetRetryIntervals changes the intervals between background calls of Probe
+// scheduled after it, and returns a function that
 // restores them. It is meant for tests.
 func SetRetryIntervals(minInterval, maxInterval time.Duration) func() {
 	oldMin, oldMax := retryMinInterval, retryMaxInterval
@@ -91,7 +95,6 @@ type Client struct {
 
 	rest    *rest.RESTClient
 	support *atomic.Int32
-	bodies  *atomic.Bool
 	retry   *retrier
 }
 
@@ -100,10 +103,21 @@ func NewClient(config *rest.Config) (*Client, error) {
 	cfg := dynamicJSONConfig(config)
 	cfg.NegotiatedSerializer = newNegotiatedSerializer(cfg.NegotiatedSerializer)
 
-	bodies := &atomic.Bool{}
+	baseURL, _, err := rest.DefaultServerUrlFor(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("determine the Kubernetes API path: %w", err)
+	}
+
+	support := &atomic.Int32{}
 
 	cfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
-		return &bodyTransport{next: rt, enabled: bodies}
+		return &bodyTransport{
+			next:       rt,
+			support:    support,
+			pathPrefix: strings.TrimSuffix(path.Clean("/"+baseURL.Path), "/"),
+			retryAfter: make(map[string]time.Time),
+			now:        time.Now,
+		}
 	})
 
 	rc, err := rest.UnversionedRESTClientFor(cfg)
@@ -113,8 +127,7 @@ func NewClient(config *rest.Config) (*Client, error) {
 
 	c := &Client{
 		rest:    rc,
-		support: &atomic.Int32{},
-		bodies:  bodies,
+		support: support,
 		retry:   &retrier{},
 	}
 	c.retry.probe = c.Probe
@@ -145,11 +158,10 @@ func dynamicJSONConfig(config *rest.Config) *rest.Config {
 	return cfg
 }
 
-// ProbeLater calls Probe again until the API server answers it, at intervals
-// growing from 10 seconds to 5 minutes. Calls are made in the background when
-// c builds a request, not on a timer, so a client nobody uses asks nothing
-// and leaves no goroutine behind. report gets the result of every call.
-func (c *Client) ProbeLater(report func(Support, error)) {
+// ProbeOnUse checks for CBOR in the background when the dynamic client is used.
+// Errors are retried with backoff; incomplete support is rechecked periodically
+// until the server can handle both CBOR reads and writes.
+func (c *Client) ProbeOnUse(report func(Support, error)) {
 	c.retry.plan(report)
 }
 
@@ -165,11 +177,11 @@ func (c *Client) Probe(ctx context.Context) (Support, error) {
 
 	switch {
 	case err == nil:
-		c.bodies.Store(true)
 		c.support.Store(int32(ResponsesAndRequests))
 
 		return ResponsesAndRequests, nil
 	case apierrors.IsNotAcceptable(err), apierrors.IsUnsupportedMediaType(err):
+		c.support.Store(int32(None))
 		return None, nil
 	case !apierrors.IsBadRequest(err):
 		return None, err
@@ -183,6 +195,7 @@ func (c *Client) Probe(ctx context.Context) (Support, error) {
 
 		return Responses, nil
 	case apierrors.IsNotAcceptable(err):
+		c.support.Store(int32(None))
 		return None, nil
 	}
 
@@ -259,7 +272,7 @@ func reviewBody(contentType string, annotations int) ([]byte, error) {
 // acceptCBOR asks for CBOR in the requests of the dynamic client once the API
 // server has confirmed it. client-go removes CBOR from the Accept header of a
 // client while its feature gate is off, so the header is set on each request.
-// Building a request also starts a due call of Probe planned by ProbeLater.
+// Building a request also starts a due call of Probe scheduled by ProbeOnUse.
 type acceptCBOR struct {
 	*rest.RESTClient
 
@@ -268,11 +281,11 @@ type acceptCBOR struct {
 }
 
 func (c acceptCBOR) accept(req *rest.Request) *rest.Request {
-	c.retry.trigger()
-
 	if Support(c.support.Load()) != None {
 		req.SetHeader("Accept", acceptHeader)
 	}
+
+	c.retry.trigger()
 
 	return req
 }
@@ -301,9 +314,7 @@ func (c acceptCBOR) Delete() *rest.Request {
 	return c.Verb(http.MethodDelete)
 }
 
-// retrier calls Probe until the API server answers it. A call is started in
-// the background by trigger, once the interval since the previous call has
-// passed.
+// retrier checks for full CBOR support while the dynamic client is in use.
 type retrier struct {
 	probe func(context.Context) (Support, error)
 
@@ -315,6 +326,8 @@ type retrier struct {
 	next        time.Time
 	interval    time.Duration
 	maxInterval time.Duration
+	lastSupport Support
+	answered    bool
 }
 
 func (r *retrier) plan(report func(Support, error)) {
@@ -322,7 +335,7 @@ func (r *retrier) plan(report func(Support, error)) {
 	r.report = report
 	r.interval = retryMinInterval
 	r.maxInterval = retryMaxInterval
-	r.next = time.Now().Add(r.interval)
+	r.next = time.Time{}
 	r.planned.Store(true)
 	r.mu.Unlock()
 }
@@ -345,22 +358,34 @@ func (r *retrier) trigger() {
 }
 
 func (r *retrier) run() {
-	ctx, cancel := context.WithTimeout(context.Background(), ProbeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
 
 	support, err := r.probe(ctx)
 
 	r.mu.Lock()
 	r.running = false
+	report := r.report
 
-	if err == nil {
-		r.planned.Store(false)
-	} else {
+	switch {
+	case err != nil:
+		r.next = time.Now().Add(min(wait.Jitter(r.interval, 0.2), r.maxInterval))
 		r.interval = min(2*r.interval, r.maxInterval)
-		r.next = time.Now().Add(wait.Jitter(r.interval, 0.2))
+	case support == ResponsesAndRequests:
+		r.planned.Store(false)
+	default:
+		r.next = time.Now().Add(r.maxInterval)
 	}
 
-	report := r.report
+	if err == nil {
+		if r.answered && r.lastSupport == support {
+			report = nil
+		}
+
+		r.answered = true
+		r.lastSupport = support
+	}
+
 	r.mu.Unlock()
 
 	if report != nil {
@@ -374,17 +399,32 @@ func (r *retrier) run() {
 //
 // If the API server rejects a CBOR body with 415 Unsupported Media Type or
 // 400 Bad Request, it has not applied the request, so the request is sent
-// again in JSON. A 415 disables CBOR bodies immediately. A 400 disables them
-// only if the JSON retry succeeds. A 400 only to CBOR comes, for
+// again in JSON. A 415 disables CBOR bodies for the affected API group/version
+// temporarily. A 400 does so only if the JSON retry succeeds. A 400 only to CBOR comes, for
 // example, from an API server before v1.36 behind the same address as a newer
 // one, during an upgrade.
 type bodyTransport struct {
-	next    http.RoundTripper
-	enabled *atomic.Bool
+	next       http.RoundTripper
+	support    *atomic.Int32
+	pathPrefix string
+	now        func() time.Time
+
+	mu         sync.Mutex
+	retryAfter map[string]time.Time
 }
 
 func (t *bodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if !t.enabled.Load() || !isJSONWrite(req) {
+	if Support(t.support.Load()) != ResponsesAndRequests || req.Header.Get("Accept") != acceptHeader || !isJSONWrite(req) {
+		return t.next.RoundTrip(req)
+	}
+
+	resourcePath, ok := strings.CutPrefix(req.URL.Path, t.pathPrefix)
+	if !ok {
+		return t.next.RoundTrip(req)
+	}
+
+	scope := apiGroupVersion(resourcePath)
+	if scope == "" || !t.canSendCBOR(scope) {
 		return t.next.RoundTrip(req)
 	}
 
@@ -408,18 +448,57 @@ func (t *bodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	if resp.StatusCode == http.StatusUnsupportedMediaType {
-		t.enabled.Store(false)
+		t.deferCBOR(scope)
 	}
 
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 
 	retry, err := t.next.RoundTrip(withBody(req, runtime.ContentTypeJSON, jsonBody))
-	if err == nil && retry.StatusCode >= http.StatusOK && retry.StatusCode < http.StatusMultipleChoices {
-		t.enabled.Store(false)
+	if resp.StatusCode == http.StatusBadRequest && err == nil && retry.StatusCode >= http.StatusOK && retry.StatusCode < http.StatusMultipleChoices {
+		t.deferCBOR(scope)
 	}
 
 	return retry, err
+}
+
+// apiGroupVersion returns the API prefix through the version, without the
+// namespace, resource name, or subresource.
+func apiGroupVersion(requestPath string) string {
+	parts := strings.SplitN(strings.TrimPrefix(requestPath, "/"), "/", 4)
+	switch {
+	case len(parts) >= 3 && parts[0] == "api":
+		return parts[0] + "/" + parts[1]
+	case len(parts) == 4 && parts[0] == "apis":
+		return parts[0] + "/" + parts[1] + "/" + parts[2]
+	default:
+		return ""
+	}
+}
+
+func (t *bodyTransport) canSendCBOR(scope string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	until, ok := t.retryAfter[scope]
+	if !ok {
+		return true
+	}
+
+	if t.now().Before(until) {
+		return false
+	}
+
+	delete(t.retryAfter, scope)
+
+	return true
+}
+
+func (t *bodyTransport) deferCBOR(scope string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.retryAfter[scope] = t.now().Add(writeFallbackTTL)
 }
 
 func isJSONWrite(req *http.Request) bool {
@@ -452,12 +531,14 @@ func withBody(req *http.Request, contentType string, body []byte) *http.Request 
 // jsonToCBOR converts an object as the dynamic client of client-go does when
 // it writes CBOR itself: through Unstructured.
 func jsonToCBOR(data []byte) ([]byte, error) {
-	obj, _, err := unstructured.UnstructuredJSONScheme.Decode(data, nil, nil)
+	var obj unstructured.Unstructured
+
+	_, _, err := unstructured.UnstructuredJSONScheme.Decode(data, nil, &obj)
 	if err != nil {
 		return nil, fmt.Errorf("decode JSON request body: %w", err)
 	}
 
-	body, err := runtime.Encode(unstructuredEncoder, obj)
+	body, err := runtime.Encode(unstructuredEncoder, &obj)
 	if err != nil {
 		return nil, fmt.Errorf("encode request body as CBOR: %w", err)
 	}

@@ -1,7 +1,6 @@
 package client
 
 import (
-	"context"
 	"fmt"
 	"log/slog"
 
@@ -14,22 +13,20 @@ import (
 // WithCBOR controls automatic CBOR negotiation for the dynamic client.
 // It is on by default.
 //
-// With CBOR on, Init asks the API server whether it supports CBOR by creating
-// up to two SelfSubjectReviews (allowed to every authenticated user, nothing
-// is stored). If it does, the dynamic client receives CBOR and, from API
-// server v1.36, also sends create and update bodies in CBOR. If the API server
-// answers that it does not, the dynamic client uses JSON. Typed clients keep
-// using protobuf.
+// The dynamic client starts with JSON. On its first request it checks for
+// CBOR in the background using up to two SelfSubjectReviews. If the API
+// server supports it, later requests accept CBOR responses and may also send
+// create and update bodies in CBOR. Typed clients keep using protobuf.
 //
-// If the API server gives no answer at Init (it is unavailable, fails or does
-// not answer within 5 seconds), the dynamic client starts with JSON and asks
-// again until the API server answers, at intervals growing from 10 seconds to
-// 5 minutes. It asks while it is used: an idle client asks nothing. Once the
-// answer is yes, the same dynamic client switches to CBOR.
+// Failed checks time out after 5 seconds and retry with backoff from 10
+// seconds up to 5 minutes. Servers with partial or no support are checked
+// again after 5 minutes so the client can switch after a cluster upgrade.
+// Checks only run while the dynamic client is being used.
 //
 // If the API server drops CBOR later, it answers in JSON, and a CBOR body it
-// rejects (415 or 400) is sent again in JSON. Later bodies use JSON after a
-// 415 or after a successful JSON retry following a 400.
+// rejects (415 or 400) is sent again in JSON. After a 415 or a successful
+// JSON retry following a 400, that API group and version use JSON for
+// writes for 5 minutes before trying CBOR again.
 //
 // CBOR works with client-go v0.32 and later and does not use the process-wide
 // CBOR feature gates of client-go, so other clients in the process are not
@@ -55,19 +52,7 @@ func (c *Client) newDynamicClient(config *rest.Config) (dynamic.Interface, error
 		return nil, fmt.Errorf("create CBOR dynamic client: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), internalcbor.ProbeTimeout)
-	defer cancel()
-
-	support, err := cborClient.Probe(ctx)
-	if err != nil {
-		c.logger.Warn("could not check whether the API server supports CBOR, the dynamic client uses JSON until the API server answers",
-			slog.String("error", err.Error()))
-		cborClient.ProbeLater(c.logCBORSupport)
-
-		return cborClient, nil
-	}
-
-	c.logCBORSupport(support, nil)
+	cborClient.ProbeOnUse(c.logCBORSupport)
 
 	return cborClient, nil
 }
@@ -76,7 +61,7 @@ func (c *Client) newDynamicClient(config *rest.Config) (dynamic.Interface, error
 func (c *Client) logCBORSupport(support internalcbor.Support, err error) {
 	switch {
 	case err != nil:
-		c.logger.Debug("could not check again whether the API server supports CBOR", slog.String("error", err.Error()))
+		c.logger.Debug("could not check whether the API server supports CBOR", slog.String("error", err.Error()))
 	case support == internalcbor.ResponsesAndRequests:
 		c.logger.Info("the dynamic client uses CBOR")
 	case support == internalcbor.Responses:

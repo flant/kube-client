@@ -15,6 +15,7 @@ func TestInitTwiceDoesNotPanic(t *testing.T) {
 
 	for i := range 2 {
 		c := New()
+		c.WithCBOR(false)
 		c.WithRestConfig(&rest.Config{Host: "https://127.0.0.1:6443"})
 
 		if err := c.Init(); err != nil {

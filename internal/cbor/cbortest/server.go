@@ -234,16 +234,15 @@ func writeObject(w http.ResponseWriter, r *http.Request, mediaType string, cbor,
 		return writeStatus(w, mediaType, http.StatusBadRequest)
 	}
 
-	var obj *unstructured.Unstructured
+	obj := &unstructured.Unstructured{}
 
 	switch contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); {
 	case contentType == runtime.ContentTypeJSON, contentType == string(types.ApplyYAMLPatchType), contentType == string(types.MergePatchType):
-		decoded, _, err := unstructured.UnstructuredJSONScheme.Decode(data, nil, nil)
+		_, _, err := unstructured.UnstructuredJSONScheme.Decode(data, nil, obj)
 		if err != nil {
 			return writeStatus(w, mediaType, http.StatusBadRequest)
 		}
 
-		obj, _ = decoded.(*unstructured.Unstructured)
 	case cbor && (contentType == runtime.ContentTypeCBOR || contentType == string(types.ApplyCBORPatchType)):
 		mode := largeBodies
 		if smallBodies {
@@ -255,7 +254,7 @@ func writeObject(w http.ResponseWriter, r *http.Request, mediaType string, cbor,
 			return writeStatus(w, mediaType, http.StatusBadRequest)
 		}
 
-		obj = &unstructured.Unstructured{Object: content}
+		obj.Object = content
 	default:
 		return writeStatus(w, mediaType, http.StatusUnsupportedMediaType)
 	}
@@ -434,6 +433,7 @@ func widget(i, depth int) unstructured.Unstructured {
 		"spec": map[string]any{
 			"replicas": int64(i),
 			"ratio":    0.25,
+			"whole":    float64(3),
 			"enabled":  i%2 == 0,
 			"nothing":  nil,
 			"tags":     []any{"a", "б", "🙂"},

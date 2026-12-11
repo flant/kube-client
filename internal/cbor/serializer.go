@@ -25,7 +25,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"reflect"
+	"strconv"
 	"strings"
 
 	fxcbor "github.com/fxamacker/cbor/v2"
@@ -49,7 +52,7 @@ var decodeMode = func() fxcbor.DecMode {
 		MaxMapPairs:              2097152,
 		IndefLength:              fxcbor.IndefLengthAllowed,
 		TagsMd:                   fxcbor.TagsAllowed,
-		IntDec:                   fxcbor.IntDecConvertSignedOrFail,
+		IntDec:                   fxcbor.IntDecConvertSignedOrBigInt,
 		MapKeyByteString:         fxcbor.MapKeyByteStringForbidden,
 		DefaultMapType:           reflect.TypeFor[map[string]any](),
 		UTF8:                     fxcbor.UTF8RejectInvalid,
@@ -182,6 +185,8 @@ func decodeUnstructured(data []byte, u runtime.Unstructured) error {
 		return fmt.Errorf("decode unstructured CBOR object: %w", err)
 	}
 
+	normalizeJSONNumbers(content)
+
 	if list, ok := u.(*unstructured.UnstructuredList); ok {
 		return fillList(list, content)
 	}
@@ -189,6 +194,41 @@ func decodeUnstructured(data []byte, u runtime.Unstructured) error {
 	u.SetUnstructuredContent(content)
 
 	return nil
+}
+
+// JSON decoding keeps integer tokens in int64 when possible and uses
+// float64 for other numbers. Match that representation for unstructured
+// CBOR objects so accessors behave the same after a format change.
+func normalizeJSONNumbers(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, element := range v {
+			v[key] = normalizeJSONNumbers(element)
+		}
+	case []any:
+		for i, element := range v {
+			v[i] = normalizeJSONNumbers(element)
+		}
+	case big.Int:
+		n, _ := v.Float64()
+		return n
+	case float64:
+		if math.Trunc(v) != v || math.Abs(v) > 1<<63 {
+			return v
+		}
+
+		if math.Abs(v) <= 1<<53 {
+			return int64(v)
+		}
+
+		// JSON uses the shortest decimal representation that round-trips
+		// for a float64. Near the int64 limits this can differ from int64(v).
+		if n, err := strconv.ParseInt(strconv.FormatFloat(v, 'f', -1, 64), 10, 64); err == nil {
+			return n
+		}
+	}
+
+	return value
 }
 
 // fillList fills list as UnstructuredJSONScheme does. SetUnstructuredContent

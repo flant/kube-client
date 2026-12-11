@@ -19,6 +19,8 @@ import (
 	authv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/typed/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -59,9 +61,9 @@ func TestCBORIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
-	cfg, namespace := cborIntegrationServiceAccount(ctx, t, admin, adminConfig)
+	cfg, namespace, widgets := cborIntegrationServiceAccount(ctx, t, admin, adminConfig)
 	t.Run("negotiation", func(t *testing.T) {
-		testRealCBORNegotiation(ctx, t, cfg, namespace, enabled, version.Minor == "36")
+		testRealCBORNegotiation(ctx, t, cfg, namespace, widgets, enabled, version.Minor == "36")
 	})
 
 	t.Run("probe failure", func(t *testing.T) {
@@ -69,7 +71,7 @@ func TestCBORIntegration(t *testing.T) {
 	})
 }
 
-func cborIntegrationServiceAccount(ctx context.Context, t *testing.T, admin *kubernetes.Clientset, adminConfig *rest.Config) (*rest.Config, string) {
+func cborIntegrationServiceAccount(ctx context.Context, t *testing.T, admin *kubernetes.Clientset, adminConfig *rest.Config) (*rest.Config, string, schema.GroupVersionResource) {
 	t.Helper()
 
 	ns, err := admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
@@ -86,6 +88,8 @@ func cborIntegrationServiceAccount(ctx context.Context, t *testing.T, admin *kub
 
 	const name = "probe"
 
+	widgets := createCBORIntegrationCRD(ctx, t, adminConfig, ns.Name+".example.com")
+
 	accounts := admin.CoreV1().ServiceAccounts(ns.Name)
 	_, err = accounts.Create(ctx, &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
@@ -94,11 +98,10 @@ func cborIntegrationServiceAccount(ctx context.Context, t *testing.T, admin *kub
 
 	_, err = admin.RbacV1().Roles(ns.Name).Create(ctx, &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Rules: []rbacv1.PolicyRule{{
-			APIGroups: []string{""},
-			Resources: []string{"configmaps"},
-			Verbs:     []string{"get", "list", "watch", "create", "update"},
-		}},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get", "list", "watch", "create", "update"}},
+			{APIGroups: []string{widgets.Group}, Resources: []string{widgets.Resource}, Verbs: []string{"get", "create", "update"}},
+		},
 	}, metav1.CreateOptions{})
 	require.NoError(t, err)
 
@@ -127,7 +130,7 @@ func cborIntegrationServiceAccount(ctx context.Context, t *testing.T, admin *kub
 		return err == nil
 	}, 5*time.Second, 50*time.Millisecond, "wait for the namespaced role binding")
 
-	return cfg, ns.Name
+	return cfg, ns.Name, widgets
 }
 
 type cborTestRoundTripper func(*http.Request) (*http.Response, error)
@@ -143,12 +146,13 @@ type cborTestExchange struct {
 	status   int
 }
 
-func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config, namespace string, enabled, largeBodies bool) {
+func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config, namespace string, widgets schema.GroupVersionResource, enabled, largeBodies bool) {
 	t.Helper()
 
 	cfg = rest.CopyConfig(cfg)
 
 	exchanges := make(chan cborTestExchange, 32)
+	probes := make(chan cborTestExchange, 2)
 
 	cfg.Wrap(func(next http.RoundTripper) http.RoundTripper {
 		return cborTestRoundTripper(func(req *http.Request) (*http.Response, error) {
@@ -157,11 +161,17 @@ func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config
 				request, _, _ := mime.ParseMediaType(req.Header.Get("Content-Type"))
 				response, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 
-				exchanges <- cborTestExchange{
+				exchange := cborTestExchange{
 					path:     req.URL.Path,
 					request:  request,
 					response: response,
 					status:   resp.StatusCode,
+				}
+
+				if exchange.path == cbortest.SelfSubjectReviewPath {
+					probes <- exchange
+				} else {
+					exchanges <- exchange
 				}
 			}
 
@@ -173,14 +183,15 @@ func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config
 	c.WithRestConfig(cfg)
 	require.NoError(t, c.Init())
 
-	reviews := 1
-	if enabled && !largeBodies {
-		reviews = 2
-	}
+	require.Empty(t, probes, "Init must not probe")
+	require.Empty(t, exchanges, "Init must not make requests")
 
-	require.Len(t, exchanges, reviews, "SelfSubjectReview requests during Init")
+	cms := c.Dynamic().Resource(configMapsGVR).Namespace(namespace)
+	list, err := cms.List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Equal(t, runtime.ContentTypeJSON, (<-exchanges).response)
 
-	probe := <-exchanges
+	probe := waitForCBORProbe(ctx, t, probes)
 	require.Equal(t, cbortest.SelfSubjectReviewPath, probe.path)
 	require.Equal(t, runtime.ContentTypeCBOR, probe.request)
 
@@ -190,7 +201,7 @@ func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config
 	case !largeBodies:
 		require.Equal(t, http.StatusBadRequest, probe.status)
 
-		fallback := <-exchanges
+		fallback := waitForCBORProbe(ctx, t, probes)
 		require.Equal(t, cbortest.SelfSubjectReviewPath, fallback.path)
 		require.Equal(t, runtime.ContentTypeJSON, fallback.request)
 		require.Equal(t, runtime.ContentTypeCBOR, fallback.response)
@@ -208,10 +219,13 @@ func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config
 		}
 	}
 
-	cms := c.Dynamic().Resource(configMapsGVR).Namespace(namespace)
-	list, err := cms.List(ctx, metav1.ListOptions{})
-	require.NoError(t, err)
-	require.Equal(t, readType, (<-exchanges).response)
+	if enabled {
+		require.Eventually(t, func() bool {
+			_, err := cms.List(ctx, metav1.ListOptions{})
+
+			return err == nil && (<-exchanges).response == readType
+		}, 5*time.Second, 10*time.Millisecond)
+	}
 
 	stream, err := cms.Watch(ctx, metav1.ListOptions{ResourceVersion: list.GetResourceVersion()})
 	require.NoError(t, err)
@@ -256,6 +270,113 @@ func testRealCBORNegotiation(ctx context.Context, t *testing.T, cfg *rest.Config
 	require.NoError(t, err)
 	require.Equal(t, readType, (<-exchanges).response)
 	require.Equal(t, updated, fetched)
+
+	testCBORIntegrationCRDWrite(ctx, t, c, namespace, widgets, writeType, exchanges)
+}
+
+func waitForCBORProbe(ctx context.Context, t *testing.T, probes <-chan cborTestExchange) cborTestExchange {
+	t.Helper()
+
+	select {
+	case probe := <-probes:
+		return probe
+	case <-ctx.Done():
+		t.Fatal("dynamic client did not probe for CBOR")
+
+		return cborTestExchange{}
+	}
+}
+
+func createCBORIntegrationCRD(ctx context.Context, t *testing.T, cfg *rest.Config, group string) schema.GroupVersionResource {
+	t.Helper()
+
+	apiExt, err := apiextensionsclient.NewForConfig(cfg)
+	require.NoError(t, err)
+
+	crds := apiExt.CustomResourceDefinitions()
+	gvr := schema.GroupVersionResource{Group: group, Version: "v1", Resource: "widgets"}
+	crd, err := crds.Create(ctx, &apiextensionsv1.CustomResourceDefinition{
+		ObjectMeta: metav1.ObjectMeta{Name: gvr.Resource + "." + group},
+		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+			Group: group,
+			Names: apiextensionsv1.CustomResourceDefinitionNames{Kind: "Widget", Plural: gvr.Resource},
+			Scope: apiextensionsv1.NamespaceScoped,
+			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{
+				Name: gvr.Version, Served: true, Storage: true,
+				Schema: &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+					Type: "object",
+					Properties: map[string]apiextensionsv1.JSONSchemaProps{
+						"items": {
+							Type: "array", Nullable: true,
+							Items: &apiextensionsv1.JSONSchemaPropsOrArray{Schema: &apiextensionsv1.JSONSchemaProps{
+								Type: "object",
+								Properties: map[string]apiextensionsv1.JSONSchemaProps{
+									"name": {Type: "string"},
+								},
+							}},
+						},
+					},
+				}},
+			}},
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		assert.NoError(t, crds.Delete(ctx, crd.Name, metav1.DeleteOptions{}))
+	})
+
+	require.Eventually(t, func() bool {
+		current, err := crds.Get(ctx, crd.Name, metav1.GetOptions{})
+		if err != nil {
+			return false
+		}
+
+		for _, condition := range current.Status.Conditions {
+			if condition.Type == apiextensionsv1.Established && condition.Status == apiextensionsv1.ConditionTrue {
+				return true
+			}
+		}
+
+		return false
+	}, 10*time.Second, 100*time.Millisecond, "wait for the Widget CRD to be established")
+
+	return gvr
+}
+
+func testCBORIntegrationCRDWrite(ctx context.Context, t *testing.T, c *Client, namespace string, gvr schema.GroupVersionResource, writeType string, exchanges <-chan cborTestExchange) {
+	t.Helper()
+
+	resource := c.Dynamic().Resource(gvr).Namespace(namespace)
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": gvr.GroupVersion().String(),
+		"kind":       "Widget",
+		"metadata":   map[string]any{"name": "null-items"},
+		"items":      nil,
+	}}
+	created, err := resource.Create(ctx, obj, metav1.CreateOptions{FieldValidation: metav1.FieldValidationStrict})
+	require.NoError(t, err)
+	require.Equal(t, writeType, (<-exchanges).request)
+	require.Contains(t, created.Object, "items")
+	require.Nil(t, created.Object["items"])
+
+	created.SetLabels(map[string]string{"updated": "true"})
+
+	updated, err := resource.Update(ctx, created, metav1.UpdateOptions{FieldValidation: metav1.FieldValidationStrict})
+	require.NoError(t, err)
+	require.Equal(t, writeType, (<-exchanges).request)
+	require.Contains(t, updated.Object, "items")
+	require.Nil(t, updated.Object["items"])
+
+	stored, err := resource.Get(ctx, obj.GetName(), metav1.GetOptions{})
+	require.NoError(t, err)
+
+	<-exchanges
+
+	require.Equal(t, updated, stored)
 }
 
 func testRealCBORFallback(ctx context.Context, t *testing.T, cfg *rest.Config, namespace string) {
@@ -276,6 +397,7 @@ func testRealCBORFallback(ctx context.Context, t *testing.T, cfg *rest.Config, n
 			var reviews atomic.Int32
 
 			listMedia := make(chan string, 1)
+			probeDone := make(chan struct{}, 1)
 
 			cfg.Wrap(func(next http.RoundTripper) http.RoundTripper {
 				return cborTestRoundTripper(func(req *http.Request) (*http.Response, error) {
@@ -290,6 +412,8 @@ func testRealCBORFallback(ctx context.Context, t *testing.T, cfg *rest.Config, n
 					}
 
 					reviews.Add(1)
+
+					defer func() { probeDone <- struct{}{} }()
 
 					if req.Body != nil {
 						_ = req.Body.Close()
@@ -325,11 +449,18 @@ func testRealCBORFallback(ctx context.Context, t *testing.T, cfg *rest.Config, n
 			c := New()
 			c.WithRestConfig(cfg)
 			require.NoError(t, c.Init())
-			require.Equal(t, int32(1), reviews.Load())
+			require.Zero(t, reviews.Load())
 
 			_, err := c.Dynamic().Resource(configMapsGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
 			require.NoError(t, err)
 			require.Equal(t, runtime.ContentTypeJSON, <-listMedia)
+
+			select {
+			case <-probeDone:
+				require.Equal(t, int32(1), reviews.Load())
+			case <-ctx.Done():
+				t.Fatal("CBOR probe did not finish")
+			}
 		})
 	}
 }

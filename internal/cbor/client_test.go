@@ -2,6 +2,7 @@ package cbor
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -140,6 +141,39 @@ func TestCBORDecodesAsJSON(t *testing.T) {
 	assert.Equal(t, oneFromJSON, oneFromCBOR)
 }
 
+func TestCBORPreservesJSONNumberTypes(t *testing.T) {
+	obj := newWidget("numbers", map[string]any{
+		"whole":    float64(3),
+		"fraction": 3.25,
+		"large":    math.Nextafter(float64(math.MaxInt64), 0),
+		"limits":   []any{int64(math.MinInt64), int64(math.MaxInt64), uint64(math.MaxUint64), -float64(1 << 63)},
+	})
+	encodedCBOR, err := runtime.Encode(unstructuredEncoder, obj)
+	require.NoError(t, err)
+
+	encodedJSON, err := runtime.Encode(unstructured.UnstructuredJSONScheme, obj)
+	require.NoError(t, err)
+
+	var fromCBOR, fromJSON unstructured.Unstructured
+
+	_, _, err = newSerializer(unstructuredCreater{}, unstructuredTyper{}).Decode(encodedCBOR, nil, &fromCBOR)
+	require.NoError(t, err)
+
+	_, _, err = unstructured.UnstructuredJSONScheme.Decode(encodedJSON, nil, &fromJSON)
+	require.NoError(t, err)
+	require.Equal(t, fromJSON, fromCBOR)
+
+	whole, found, err := unstructured.NestedInt64(fromCBOR.Object, "spec", "whole")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, int64(3), whole)
+
+	fraction, found, err := unstructured.NestedFloat64(fromCBOR.Object, "spec", "fraction")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, 3.25, fraction)
+}
+
 // A CBOR Status must become the same API error as a JSON one.
 func TestErrorStatus(t *testing.T) {
 	srv := cbortest.NewServer(t)
@@ -193,6 +227,14 @@ func TestWatch(t *testing.T) {
 			{Type: watch.Added, Object: obj},
 			{Type: watch.Error, Object: status},
 		}, events)
+
+		watched, ok := events[0].Object.(*unstructured.Unstructured)
+		require.True(t, ok)
+
+		whole, found, err := unstructured.NestedInt64(watched.Object, "spec", "whole")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, int64(3), whole)
 		assert.Equal(t, runtime.ContentTypeCBORSequence, srv.LastRequest().Response)
 	})
 }
@@ -287,6 +329,44 @@ func TestCreateSendsCBORAfterProbe(t *testing.T) {
 	assert.Equal(t, string(types.ApplyCBORPatchType), srv.LastRequest().ContentType)
 }
 
+func TestCBORWritePreservesTopLevelItems(t *testing.T) {
+	for _, contentType := range []string{runtime.ContentTypeJSON, runtime.ContentTypeCBOR} {
+		t.Run(contentType, func(t *testing.T) {
+			srv := cbortest.NewServer(t)
+			srv.SetCBOR(contentType == runtime.ContentTypeCBOR)
+
+			ctx := context.Background()
+			c := newClient(t, srv.URL)
+			_, err := c.Probe(ctx)
+			require.NoError(t, err)
+
+			resource := widgets(c)
+
+			for name, items := range map[string]any{
+				"array-items": []any{map[string]any{"name": "first"}},
+				"null-items":  nil,
+			} {
+				t.Run(name, func(t *testing.T) {
+					obj := newWidget(name, map[string]any{"enabled": true})
+					obj.Object["items"] = items
+
+					created, err := resource.Create(ctx, obj, metav1.CreateOptions{})
+					require.NoError(t, err)
+					assert.Equal(t, contentType, srv.LastRequest().ContentType)
+					assert.Equal(t, obj, created)
+
+					obj.SetLabels(map[string]string{"updated": "true"})
+
+					updated, err := resource.Update(ctx, obj, metav1.UpdateOptions{})
+					require.NoError(t, err)
+					assert.Equal(t, contentType, srv.LastRequest().ContentType)
+					assert.Equal(t, obj, updated)
+				})
+			}
+		})
+	}
+}
+
 // An API server that stops reading CBOR answers 415: the request is sent
 // again in JSON, and later bodies go in JSON.
 func TestCreateFallsBackToJSONOnUnsupportedMediaType(t *testing.T) {
@@ -377,15 +457,17 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 func TestTransientJSONRetryErrorKeepsCBORBodies(t *testing.T) {
 	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			enabled := &atomic.Bool{}
-			enabled.Store(true)
+			support := &atomic.Int32{}
+			support.Store(int32(ResponsesAndRequests))
 
 			statuses := []int{http.StatusBadRequest, status, http.StatusOK}
 
 			var contentTypes []string
 
 			transport := bodyTransport{
-				enabled: enabled,
+				support:    support,
+				retryAfter: make(map[string]time.Time),
+				now:        time.Now,
 				next: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					defer req.Body.Close()
 
@@ -402,6 +484,7 @@ func TestTransientJSONRetryErrorKeepsCBORBodies(t *testing.T) {
 				body := strings.NewReader(`{"apiVersion":"example.com/v1","kind":"Widget"}`)
 				req := httptest.NewRequest(http.MethodPut, cbortest.WidgetsPath+"/widget-0/status", body)
 				req.Header.Set("Content-Type", runtime.ContentTypeJSON)
+				req.Header.Set("Accept", acceptHeader)
 
 				resp, err := transport.RoundTrip(req)
 				require.NoError(t, err)
@@ -414,15 +497,73 @@ func TestTransientJSONRetryErrorKeepsCBORBodies(t *testing.T) {
 	}
 }
 
-// probeLater plans calls of Probe without waiting between them and returns
+func TestWriteFallbackIsScopedToAPIGroupVersionAndExpires(t *testing.T) {
+	const prefix = "/proxy/apis/v1"
+
+	now := time.Now()
+	support := &atomic.Int32{}
+	support.Store(int32(ResponsesAndRequests))
+
+	var contentTypes []string
+
+	transport := bodyTransport{
+		support:    support,
+		pathPrefix: prefix,
+		retryAfter: make(map[string]time.Time),
+		now:        func() time.Time { return now },
+		next: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			defer req.Body.Close()
+
+			mediaType := req.Header.Get("Content-Type")
+			contentTypes = append(contentTypes, mediaType)
+			code := http.StatusCreated
+
+			if strings.Contains(req.URL.Path, "/legacy.example/v1/") && mediaType == runtime.ContentTypeCBOR && len(contentTypes) == 1 {
+				code = http.StatusUnsupportedMediaType
+			}
+
+			return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+		}),
+	}
+
+	send := func(resourcePath string) {
+		t.Helper()
+
+		req := httptest.NewRequest(http.MethodPost, prefix+resourcePath, strings.NewReader(`{"apiVersion":"example.com/v1","kind":"Widget"}`))
+		req.Header.Set("Accept", acceptHeader)
+		req.Header.Set("Content-Type", runtime.ContentTypeJSON)
+
+		resp, err := transport.RoundTrip(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, http.StatusCreated, resp.StatusCode)
+	}
+
+	send("/apis/legacy.example/v1/namespaces/default/widgets")
+	send("/apis/legacy.example/v1/namespaces/default/gadgets")
+	send("/apis/legacy.example/v2/namespaces/default/widgets")
+	send("/api/v1/namespaces/default/configmaps")
+
+	now = now.Add(writeFallbackTTL)
+
+	send("/apis/legacy.example/v1/namespaces/default/widgets")
+
+	assert.Equal(t, []string{
+		runtime.ContentTypeCBOR, runtime.ContentTypeJSON,
+		runtime.ContentTypeJSON, runtime.ContentTypeCBOR,
+		runtime.ContentTypeCBOR, runtime.ContentTypeCBOR,
+	}, contentTypes)
+}
+
+// probeOnUse plans calls of Probe without waiting between them and returns
 // the errors they report.
-func probeLater(t *testing.T, c *Client) <-chan error {
+func probeOnUse(t *testing.T, c *Client) <-chan error {
 	t.Helper()
 	t.Cleanup(SetRetryIntervals(time.Nanosecond, time.Nanosecond))
 
 	results := make(chan error, 100)
 
-	c.ProbeLater(func(_ Support, err error) { results <- err })
+	c.ProbeOnUse(func(_ Support, err error) { results <- err })
 
 	return results
 }
@@ -446,7 +587,7 @@ func nextResult(t *testing.T, c *Client, results <-chan error) error {
 
 // An API server that could not be asked is asked again while the client is
 // used, and the same client switches to CBOR once the server answers.
-func TestProbeLaterSwitchesToCBOR(t *testing.T) {
+func TestProbeOnUseSwitchesToCBOR(t *testing.T) {
 	ctx := context.Background()
 
 	srv := cbortest.NewServer(t)
@@ -458,7 +599,7 @@ func TestProbeLaterSwitchesToCBOR(t *testing.T) {
 	_, err := c.Probe(ctx)
 	require.Error(t, err)
 
-	results := probeLater(t, c)
+	results := probeOnUse(t, c)
 
 	require.Error(t, nextResult(t, c, results), "the server is still unavailable")
 	require.Error(t, nextResult(t, c, results), "the server is still unavailable")
@@ -476,42 +617,34 @@ func TestProbeLaterSwitchesToCBOR(t *testing.T) {
 	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().ContentType)
 }
 
-// Calls stop once the API server answers, here that it has no CBOR.
-func TestProbeLaterStopsAtAnswer(t *testing.T) {
-	ctx := context.Background()
-
+func TestProbeOnUseRechecksAfterUpgrade(t *testing.T) {
 	srv := cbortest.NewServer(t)
-	srv.SetUnavailable(true)
 
 	c := newClient(t, srv.URL)
-	results := probeLater(t, c)
-
-	require.Error(t, nextResult(t, c, results))
-
-	srv.SetUnavailable(false)
+	results := probeOnUse(t, c)
 
 	require.NoError(t, nextResult(t, c, results))
+	assert.Equal(t, None, Support(c.support.Load()))
 
-	probes := srv.RequestsTo(cbortest.SelfSubjectReviewPath)
+	srv.SetCBOR(true)
 
-	for range 3 {
-		_, err := widgets(c).List(ctx, metav1.ListOptions{})
-		require.NoError(t, err)
-	}
-
-	assert.Equal(t, probes, srv.RequestsTo(cbortest.SelfSubjectReviewPath), "Probe must not be called after an answer")
-	assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Response)
+	require.NoError(t, nextResult(t, c, results))
+	assert.Equal(t, ResponsesAndRequests, Support(c.support.Load()))
 }
 
-// Probe is not called again before the interval passes.
-func TestProbeLaterWaitsForTheInterval(t *testing.T) {
+func TestProbeOnUseWaitsForTheIntervalBeforeRetrying(t *testing.T) {
 	srv := cbortest.NewServer(t)
 	srv.SetUnavailable(true)
 
 	c := newClient(t, srv.URL)
-	c.ProbeLater(func(Support, error) {})
+	results := make(chan error, 1)
+
+	c.ProbeOnUse(func(_ Support, err error) { results <- err })
+
+	assert.Zero(t, srv.RequestsTo(cbortest.SelfSubjectReviewPath))
+	require.Error(t, nextResult(t, c, results))
 
 	_, _ = widgets(c).List(context.Background(), metav1.ListOptions{})
 
-	assert.Zero(t, srv.RequestsTo(cbortest.SelfSubjectReviewPath))
+	assert.Equal(t, 1, srv.RequestsTo(cbortest.SelfSubjectReviewPath))
 }
