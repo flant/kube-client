@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	apicbor "k8s.io/apimachinery/pkg/runtime/serializer/cbor"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Widgets is served in namespace "default" at WidgetsPath.
@@ -54,6 +55,7 @@ type Server struct {
 	cbor        bool
 	smallBodies bool
 	widgets     int
+	widgetDepth int
 	requests    []Request
 }
 
@@ -103,6 +105,14 @@ func (s *Server) SetWidgets(n int) {
 	s.widgets = n
 }
 
+// SetWidgetDepth controls the depth of the nested field in each widget.
+func (s *Server) SetWidgetDepth(depth int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.widgetDepth = depth
+}
+
 // Requests returns the requests received so far.
 func (s *Server) Requests() []Request {
 	s.mu.Lock()
@@ -141,7 +151,7 @@ func (s *Server) RequestsTo(path string) int {
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	unavailable, cbor, smallBodies, widgets := s.unavailable, s.cbor, s.smallBodies, s.widgets
+	unavailable, cbor, smallBodies, widgets, depth := s.unavailable, s.cbor, s.smallBodies, s.widgets, s.widgetDepth
 	s.mu.Unlock()
 
 	req := Request{Method: r.Method, Path: r.URL.Path, Accept: r.Header.Get("Accept")}
@@ -155,13 +165,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case mediaType == "":
 		req.Response, req.Status = writeStatus(w, runtime.ContentTypeJSON, http.StatusNotAcceptable)
 	case r.Method == http.MethodPost && (r.URL.Path == SelfSubjectReviewPath || r.URL.Path == WidgetsPath):
-		req.Response, req.Status = create(w, r, mediaType, cbor, smallBodies)
+		req.Response, req.Status = writeObject(w, r, mediaType, cbor, smallBodies)
+	case (r.Method == http.MethodPut || r.Method == http.MethodPatch) && strings.HasPrefix(r.URL.Path, WidgetsPath+"/"):
+		req.Response, req.Status = writeObject(w, r, mediaType, cbor, smallBodies)
 	case r.Method == http.MethodGet && r.URL.Path == WidgetsPath && r.URL.Query().Get("watch") == "true":
-		req.Response, req.Status = watchWidgets(w, mediaType, widgets)
+		req.Response, req.Status = watchWidgets(w, mediaType, widgets, depth)
 	case r.Method == http.MethodGet && r.URL.Path == WidgetsPath:
-		req.Response, req.Status = write(w, mediaType, http.StatusOK, widgetList(widgets))
+		req.Response, req.Status = write(w, mediaType, http.StatusOK, widgetList(widgets, depth))
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, WidgetsPath+"/widget-"):
-		req.Response, req.Status = getWidget(w, mediaType, strings.TrimPrefix(r.URL.Path, WidgetsPath+"/widget-"), widgets)
+		req.Response, req.Status = getWidget(w, mediaType, strings.TrimPrefix(r.URL.Path, WidgetsPath+"/widget-"), widgets, depth)
 	default:
 		req.Response, req.Status = writeStatus(w, mediaType, http.StatusNotFound)
 	}
@@ -204,9 +216,8 @@ func negotiate(accept string, cbor bool) string {
 	return ""
 }
 
-// create answers with the object in the request body, as kube-apiserver
-// answers a create request.
-func create(w http.ResponseWriter, r *http.Request, mediaType string, cbor, smallBodies bool) (string, int) {
+// writeObject echoes the object submitted by the client.
+func writeObject(w http.ResponseWriter, r *http.Request, mediaType string, cbor, smallBodies bool) (string, int) {
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		return writeStatus(w, mediaType, http.StatusBadRequest)
@@ -215,14 +226,14 @@ func create(w http.ResponseWriter, r *http.Request, mediaType string, cbor, smal
 	var obj *unstructured.Unstructured
 
 	switch contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); {
-	case contentType == runtime.ContentTypeJSON:
+	case contentType == runtime.ContentTypeJSON, contentType == string(types.ApplyYAMLPatchType):
 		decoded, _, err := unstructured.UnstructuredJSONScheme.Decode(data, nil, nil)
 		if err != nil {
 			return writeStatus(w, mediaType, http.StatusBadRequest)
 		}
 
 		obj, _ = decoded.(*unstructured.Unstructured)
-	case contentType == runtime.ContentTypeCBOR && cbor:
+	case cbor && (contentType == runtime.ContentTypeCBOR || contentType == string(types.ApplyCBORPatchType)):
 		mode := largeBodies
 		if smallBodies {
 			mode = smallBodiesMode
@@ -251,23 +262,27 @@ func create(w http.ResponseWriter, r *http.Request, mediaType string, cbor, smal
 		}}
 	}
 
-	return write(w, mediaType, http.StatusCreated, obj)
+	if r.Method == http.MethodPost {
+		return write(w, mediaType, http.StatusCreated, obj)
+	}
+
+	return write(w, mediaType, http.StatusOK, obj)
 }
 
-func getWidget(w http.ResponseWriter, mediaType, suffix string, widgets int) (string, int) {
+func getWidget(w http.ResponseWriter, mediaType, suffix string, widgets, depth int) (string, int) {
 	i, err := strconv.Atoi(suffix)
 	if err != nil || i < 0 || i >= widgets {
 		return writeStatus(w, mediaType, http.StatusNotFound)
 	}
 
-	obj := widget(i)
+	obj := widget(i, depth)
 
 	return write(w, mediaType, http.StatusOK, &obj)
 }
 
 // watchWidgets sends an ADDED event for each widget: a CBOR sequence or one
 // JSON object per line, as kube-apiserver does.
-func watchWidgets(w http.ResponseWriter, mediaType string, widgets int) (string, int) {
+func watchWidgets(w http.ResponseWriter, mediaType string, widgets, depth int) (string, int) {
 	contentType := mediaType
 	if mediaType == runtime.ContentTypeCBOR {
 		contentType = runtime.ContentTypeCBORSequence
@@ -277,7 +292,7 @@ func watchWidgets(w http.ResponseWriter, mediaType string, widgets int) (string,
 	w.WriteHeader(http.StatusOK)
 
 	for i := range widgets {
-		obj := widget(i)
+		obj := widget(i, depth)
 
 		raw, err := encode(mediaType, &obj)
 		if err != nil {
@@ -347,7 +362,7 @@ func encode(mediaType string, obj runtime.Object) ([]byte, error) {
 }
 
 // widgetList returns a list whose items, like those of typed lists, have no kind.
-func widgetList(widgets int) *unstructured.UnstructuredList {
+func widgetList(widgets, depth int) *unstructured.UnstructuredList {
 	list := &unstructured.UnstructuredList{Object: map[string]any{
 		"apiVersion": "example.com/v1",
 		"kind":       "WidgetList",
@@ -355,7 +370,7 @@ func widgetList(widgets int) *unstructured.UnstructuredList {
 	}}
 
 	for i := range widgets {
-		item := widget(i)
+		item := widget(i, depth)
 		delete(item.Object, "apiVersion")
 		delete(item.Object, "kind")
 
@@ -367,7 +382,12 @@ func widgetList(widgets int) *unstructured.UnstructuredList {
 
 // widget returns an object with fields of every JSON type, to compare CBOR
 // with JSON.
-func widget(i int) unstructured.Unstructured {
+func widget(i, depth int) unstructured.Unstructured {
+	nested := map[string]any{"list": []any{map[string]any{"x": int64(-1)}}}
+	for range depth {
+		nested = map[string]any{"nested": nested}
+	}
+
 	return unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "example.com/v1",
 		"kind":       "Widget",
@@ -384,7 +404,7 @@ func widget(i int) unstructured.Unstructured {
 			"nothing":  nil,
 			"tags":     []any{"a", "б", "🙂"},
 			"data":     "dmFsdWU=",
-			"nested":   map[string]any{"list": []any{map[string]any{"x": int64(-1)}}},
+			"nested":   nested,
 		},
 	}}
 }

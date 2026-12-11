@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,8 +16,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/features"
+	featuretesting "k8s.io/client-go/features/testing"
 	"k8s.io/client-go/rest"
 
 	"github.com/flant/kube-client/internal/cbor/cbortest"
@@ -35,6 +40,9 @@ func widgets(c *Client) dynamic.ResourceInterface {
 }
 
 func TestProbe(t *testing.T) {
+	featuretesting.SetFeatureDuringTest(t, features.ClientsAllowCBOR, true)
+	featuretesting.SetFeatureDuringTest(t, features.ClientsPreferCBOR, true)
+
 	tests := map[string]struct {
 		cbor        bool
 		smallBodies bool
@@ -51,9 +59,21 @@ func TestProbe(t *testing.T) {
 			srv.SetCBOR(tt.cbor)
 			srv.SetSmallBodies(tt.smallBodies)
 
-			support, err := newClient(t, srv.URL).Probe(context.Background())
+			c := newClient(t, srv.URL)
+			ctx := context.Background()
+			support, err := c.Probe(ctx)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, support)
+
+			_, err = widgets(c).Create(ctx, newWidget("new", nil), metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			wantContentType := runtime.ContentTypeJSON
+			if support == ResponsesAndRequests {
+				wantContentType = runtime.ContentTypeCBOR
+			}
+
+			assert.Equal(t, wantContentType, srv.LastRequest().ContentType)
 		})
 	}
 }
@@ -126,27 +146,55 @@ func TestErrorStatus(t *testing.T) {
 }
 
 func TestWatch(t *testing.T) {
-	srv := cbortest.NewServer(t)
-	srv.SetCBOR(true)
+	for _, gates := range []struct {
+		name   string
+		allow  bool
+		prefer bool
+	}{
+		{name: "both disabled"},
+		{name: "allow enabled", allow: true},
+		{name: "both enabled", allow: true, prefer: true},
+	} {
+		t.Run(gates.name, func(t *testing.T) {
+			featuretesting.SetFeatureDuringTest(t, features.ClientsAllowCBOR, gates.allow)
+			featuretesting.SetFeatureDuringTest(t, features.ClientsPreferCBOR, gates.prefer)
 
-	w, err := widgets(probedClient(t, srv)).Watch(context.Background(), metav1.ListOptions{})
-	require.NoError(t, err)
+			srv := cbortest.NewServer(t)
+			srv.SetCBOR(true)
+			srv.SetWidgetDepth(150)
 
-	defer w.Stop()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
 
-	var names []string
+			resource := widgets(probedClient(t, srv))
+			obj, err := resource.Get(ctx, "widget-0", metav1.GetOptions{})
+			require.NoError(t, err)
 
-	for event := range w.ResultChan() {
-		require.Equal(t, watch.Added, event.Type, event.Object)
+			list, err := resource.List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, list.Items, 3)
+			require.Equal(t, *obj, list.Items[0])
 
-		obj, ok := event.Object.(*unstructured.Unstructured)
-		require.True(t, ok, event.Object)
+			w, err := resource.Watch(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
 
-		names = append(names, obj.GetName())
+			defer w.Stop()
+
+			var watched []unstructured.Unstructured
+
+			for event := range w.ResultChan() {
+				require.Equal(t, watch.Added, event.Type, event.Object)
+
+				obj, ok := event.Object.(*unstructured.Unstructured)
+				require.True(t, ok, event.Object)
+
+				watched = append(watched, *obj)
+			}
+
+			require.Equal(t, list.Items, watched)
+			assert.Equal(t, runtime.ContentTypeCBORSequence, srv.LastRequest().Response)
+		})
 	}
-
-	assert.Equal(t, []string{"widget-0", "widget-1", "widget-2"}, names)
-	assert.Equal(t, runtime.ContentTypeCBORSequence, srv.LastRequest().Response)
 }
 
 func newWidget(name string, spec map[string]any) *unstructured.Unstructured {
@@ -179,6 +227,9 @@ func lastTwo(srv *cbortest.Server) (cbortest.Request, cbortest.Request) {
 }
 
 func TestCreateSendsCBORAfterProbe(t *testing.T) {
+	featuretesting.SetFeatureDuringTest(t, features.ClientsAllowCBOR, true)
+	featuretesting.SetFeatureDuringTest(t, features.ClientsPreferCBOR, true)
+
 	ctx := context.Background()
 
 	srv := cbortest.NewServer(t)
@@ -201,6 +252,24 @@ func TestCreateSendsCBORAfterProbe(t *testing.T) {
 	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().ContentType)
 	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().Response)
 	assert.Equal(t, obj.Object["spec"], created.Object["spec"])
+
+	resource := widgets(c)
+	updated, err := resource.UpdateStatus(ctx, obj, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, obj, updated)
+	assert.Equal(t, cbortest.WidgetsPath+"/new/status", srv.LastRequest().Path)
+	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().ContentType)
+
+	_, err = resource.Apply(ctx, obj.GetName(), obj, metav1.ApplyOptions{FieldManager: "test"})
+	require.NoError(t, err)
+	assert.Equal(t, string(types.ApplyYAMLPatchType), srv.LastRequest().ContentType)
+	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().Response)
+
+	patch, err := runtime.Encode(unstructuredEncoder, obj)
+	require.NoError(t, err)
+	_, err = resource.Patch(ctx, obj.GetName(), types.ApplyCBORPatchType, patch, metav1.PatchOptions{FieldManager: "test"})
+	require.NoError(t, err)
+	assert.Equal(t, string(types.ApplyCBORPatchType), srv.LastRequest().ContentType)
 }
 
 // An API server that stops reading CBOR answers 415: the request is sent
@@ -282,6 +351,52 @@ func TestBadRequestKeepsCBORBodies(t *testing.T) {
 	_, err = widgets(c).Create(ctx, newWidget("good", nil), metav1.CreateOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().ContentType)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestTransientJSONRetryErrorKeepsCBORBodies(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			enabled := &atomic.Bool{}
+			enabled.Store(true)
+
+			statuses := []int{http.StatusBadRequest, status, http.StatusOK}
+
+			var contentTypes []string
+
+			transport := bodyTransport{
+				enabled: enabled,
+				next: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					defer req.Body.Close()
+
+					require.Less(t, len(contentTypes), len(statuses))
+
+					code := statuses[len(contentTypes)]
+					contentTypes = append(contentTypes, req.Header.Get("Content-Type"))
+
+					return &http.Response{StatusCode: code, Body: http.NoBody}, nil
+				}),
+			}
+
+			for _, want := range []int{status, http.StatusOK} {
+				body := strings.NewReader(`{"apiVersion":"example.com/v1","kind":"Widget"}`)
+				req := httptest.NewRequest(http.MethodPut, cbortest.WidgetsPath+"/widget-0/status", body)
+				req.Header.Set("Content-Type", runtime.ContentTypeJSON)
+
+				resp, err := transport.RoundTrip(req)
+				require.NoError(t, err)
+				assert.Equal(t, want, resp.StatusCode)
+				assert.NoError(t, resp.Body.Close())
+			}
+
+			assert.Equal(t, []string{runtime.ContentTypeCBOR, runtime.ContentTypeJSON, runtime.ContentTypeCBOR}, contentTypes)
+		})
+	}
 }
 
 // probeLater plans calls of Probe without waiting between them and returns

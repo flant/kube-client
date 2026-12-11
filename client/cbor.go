@@ -10,8 +10,8 @@ import (
 	internalcbor "github.com/flant/kube-client/internal/cbor"
 )
 
-// WithCBOR turns CBOR for the dynamic client off or back on. It is on by
-// default.
+// WithCBOR controls automatic CBOR negotiation for the dynamic client.
+// It is on by default.
 //
 // With CBOR on, Init asks the API server whether it supports CBOR by creating
 // up to two SelfSubjectReviews (allowed to every authenticated user, nothing
@@ -27,8 +27,8 @@ import (
 // answer is yes, the same dynamic client switches to CBOR.
 //
 // If the API server drops CBOR later, it answers in JSON, and a CBOR body it
-// rejects (415, or 400 that JSON does not get) is sent again in JSON, as are
-// all bodies after it.
+// rejects (415 or 400) is sent again in JSON. Later bodies use JSON after a
+// 415 or after a successful JSON retry following a 400.
 //
 // CBOR works with client-go v0.32 and later and does not use the process-wide
 // CBOR feature gates of client-go, so other clients in the process are not
@@ -41,7 +41,7 @@ func (c *Client) WithCBOR(enabled bool) {
 // supports CBOR, a JSON one otherwise.
 func (c *Client) newDynamicClient(config *rest.Config) (dynamic.Interface, error) {
 	if c.cborDisabled || c.acceptOnlyJSONContentType {
-		return dynamic.NewForConfig(config)
+		return internalcbor.NewJSONClient(config)
 	}
 
 	cborClient, err := internalcbor.NewClient(config)
@@ -58,16 +58,12 @@ func (c *Client) newDynamicClient(config *rest.Config) (dynamic.Interface, error
 			slog.String("error", err.Error()))
 		cborClient.ProbeLater(c.logCBORSupport)
 
-		return cborClient.DynamicClient, nil
+		return cborClient, nil
 	}
 
 	c.logCBORSupport(support, nil)
 
-	if support == internalcbor.None {
-		return dynamic.NewForConfig(config)
-	}
-
-	return cborClient.DynamicClient, nil
+	return cborClient, nil
 }
 
 // logCBORSupport logs what the API server answered about CBOR.

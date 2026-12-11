@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// The decoder in this file is adapted from k8s.io/apimachinery/pkg/runtime/serializer/cbor
+// The decoder and framer in this file are adapted from k8s.io/apimachinery/pkg/runtime/serializer/cbor
 // and k8s.io/client-go/dynamic v0.32: the decoder options are the same, the size limits
 // are those of v0.36, and lists are filled as UnstructuredJSONScheme fills them.
 
@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 
@@ -324,9 +325,49 @@ func (unstructuredTyper) Recognizes(schema.GroupVersionKind) bool {
 	return true
 }
 
+// streamFramer uses the same decoding limits for frame boundaries and objects.
+// The upstream framer uses the default CBOR limits, including a depth of 32.
+type streamFramer struct {
+	runtime.Framer
+}
+
+func (streamFramer) NewFrameReader(r io.ReadCloser) io.ReadCloser {
+	return &streamFrameReader{decoder: decodeMode.NewDecoder(r), Closer: r}
+}
+
+type streamFrameReader struct {
+	io.Closer
+	decoder  *fxcbor.Decoder
+	overflow []byte
+}
+
+func (r *streamFrameReader) Read(dst []byte) (int, error) {
+	frame := r.overflow
+	if len(frame) == 0 {
+		raw := fxcbor.RawMessage(dst[:0:len(dst)])
+		if err := r.decoder.Decode(&raw); err != nil {
+			return 0, err
+		}
+
+		frame = raw
+	}
+
+	n := copy(dst, frame)
+	if n < len(frame) {
+		r.overflow = frame[n:]
+
+		return n, io.ErrShortBuffer
+	}
+
+	r.overflow = nil
+
+	return n, nil
+}
+
 // negotiatedSerializer adds CBOR to the media types of the dynamic client.
-// Watch responses come as a CBOR sequence, which client-go maps to the CBOR
-// serializer only while its feature gate is on, so the sequence is listed too.
+// Watch responses come as a CBOR sequence. client-go looks up its stream
+// decoder by application/cbor when its feature gate is on and by
+// application/cbor-seq otherwise.
 type negotiatedSerializer struct {
 	runtime.NegotiatedSerializer
 
@@ -335,6 +376,10 @@ type negotiatedSerializer struct {
 
 func newNegotiatedSerializer(base runtime.NegotiatedSerializer) negotiatedSerializer {
 	object := newSerializer(unstructuredCreater{}, unstructuredTyper{})
+	stream := &runtime.StreamSerializerInfo{
+		Serializer: newSerializer(scheme, scheme),
+		Framer:     streamFramer{Framer: apicbor.NewFramer()},
+	}
 
 	mediaTypes := make([]runtime.SerializerInfo, 0, len(base.SupportedMediaTypes())+2)
 
@@ -352,16 +397,14 @@ func newNegotiatedSerializer(base runtime.NegotiatedSerializer) negotiatedSerial
 			MediaTypeType:    "application",
 			MediaTypeSubType: "cbor",
 			Serializer:       object,
+			StreamSerializer: stream,
 		},
 		runtime.SerializerInfo{
 			MediaType:        runtime.ContentTypeCBORSequence,
 			MediaTypeType:    "application",
 			MediaTypeSubType: "cbor-seq",
 			Serializer:       object,
-			StreamSerializer: &runtime.StreamSerializerInfo{
-				Serializer: newSerializer(scheme, scheme),
-				Framer:     apicbor.NewFramer(),
-			},
+			StreamSerializer: stream,
 		},
 	)
 

@@ -8,8 +8,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/features"
+	featuretesting "k8s.io/client-go/features/testing"
 	"k8s.io/client-go/rest"
 
 	internalcbor "github.com/flant/kube-client/internal/cbor"
@@ -43,12 +46,16 @@ func TestInitSwitchesToCBORWhenTheAPIServerSupportsIt(t *testing.T) {
 	srv := cbortest.NewServer(t)
 	srv.SetCBOR(true)
 
+	gates := features.FeatureGates()
+	allowed := gates.Enabled(features.ClientsAllowCBOR)
+	preferred := gates.Enabled(features.ClientsPreferCBOR)
+
 	listWidgets(t, initClient(t, srv))
 
 	assert.Equal(t, runtime.ContentTypeCBOR, srv.LastRequest().Response)
 	// Other clients of the process must stay as they are.
-	assert.False(t, features.FeatureGates().Enabled(features.ClientsAllowCBOR))
-	assert.False(t, features.FeatureGates().Enabled(features.ClientsPreferCBOR))
+	assert.Equal(t, allowed, features.FeatureGates().Enabled(features.ClientsAllowCBOR))
+	assert.Equal(t, preferred, features.FeatureGates().Enabled(features.ClientsPreferCBOR))
 }
 
 func TestInitAsksAgainWhenTheAPIServerWasUnavailable(t *testing.T) {
@@ -72,6 +79,9 @@ func TestInitAsksAgainWhenTheAPIServerWasUnavailable(t *testing.T) {
 }
 
 func TestInitKeepsJSONWhenTheAPIServerHasNoCBOR(t *testing.T) {
+	featuretesting.SetFeatureDuringTest(t, features.ClientsAllowCBOR, true)
+	featuretesting.SetFeatureDuringTest(t, features.ClientsPreferCBOR, true)
+
 	srv := cbortest.NewServer(t)
 
 	listWidgets(t, initClient(t, srv))
@@ -79,23 +89,41 @@ func TestInitKeepsJSONWhenTheAPIServerHasNoCBOR(t *testing.T) {
 	assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Accept)
 }
 
-func TestWithCBORFalseAsksNothing(t *testing.T) {
-	srv := cbortest.NewServer(t)
-	srv.SetCBOR(true)
+func TestCBOROptOutKeepsJSON(t *testing.T) {
+	featuretesting.SetFeatureDuringTest(t, features.ClientsAllowCBOR, true)
+	featuretesting.SetFeatureDuringTest(t, features.ClientsPreferCBOR, true)
 
-	c := initClient(t, srv, func(c *Client) { c.WithCBOR(false) })
+	for name, opt := range map[string]func(*Client){
+		"WithCBOR(false)":                     func(c *Client) { c.WithCBOR(false) },
+		"WithAcceptOnlyJSONContentType(true)": func(c *Client) { c.WithAcceptOnlyJSONContentType(true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := cbortest.NewServer(t)
+			srv.SetCBOR(true)
 
-	assert.Empty(t, srv.Requests())
+			c := initClient(t, srv, opt)
+			require.Empty(t, srv.Requests())
 
-	listWidgets(t, c)
-	assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Response)
-}
+			listWidgets(t, c)
+			assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Accept)
 
-func TestAcceptOnlyJSONTurnsCBOROff(t *testing.T) {
-	srv := cbortest.NewServer(t)
-	srv.SetCBOR(true)
+			obj := &unstructured.Unstructured{}
+			obj.SetAPIVersion("example.com/v1")
+			obj.SetKind("Widget")
+			obj.SetName("new")
 
-	initClient(t, srv, func(c *Client) { c.WithAcceptOnlyJSONContentType(true) })
+			ctx := context.Background()
+			resource := c.Dynamic().Resource(cbortest.Widgets).Namespace("default")
+			_, err := resource.Create(ctx, obj, metav1.CreateOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().ContentType)
+			assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Response)
 
-	assert.Empty(t, srv.Requests())
+			_, err = resource.ApplyStatus(ctx, obj.GetName(), obj, metav1.ApplyOptions{FieldManager: "test", Force: true})
+			require.NoError(t, err)
+			assert.Equal(t, cbortest.WidgetsPath+"/new/status", srv.LastRequest().Path)
+			assert.Equal(t, string(types.ApplyYAMLPatchType), srv.LastRequest().ContentType)
+			assert.Equal(t, runtime.ContentTypeJSON, srv.LastRequest().Response)
+		})
+	}
 }

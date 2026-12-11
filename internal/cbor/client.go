@@ -87,7 +87,7 @@ var unstructuredEncoder = apicbor.NewSerializer(unstructuredCreater{}, unstructu
 // server supports CBOR. Then it asks for CBOR responses and, if the server
 // reads CBOR, sends create and update bodies in CBOR.
 type Client struct {
-	*dynamic.DynamicClient
+	dynamic.Interface
 
 	rest    *rest.RESTClient
 	support *atomic.Int32
@@ -97,11 +97,7 @@ type Client struct {
 
 // NewClient creates a Client. It makes no requests.
 func NewClient(config *rest.Config) (*Client, error) {
-	cfg := dynamic.ConfigFor(config)
-	// As dynamic.NewForConfigAndClient does: the dynamic client builds
-	// absolute paths.
-	cfg.GroupVersion = nil
-	cfg.APIPath = "/if-you-see-this-search-for-the-break"
+	cfg := dynamicJSONConfig(config)
 	cfg.NegotiatedSerializer = newNegotiatedSerializer(cfg.NegotiatedSerializer)
 
 	bodies := &atomic.Bool{}
@@ -122,9 +118,31 @@ func NewClient(config *rest.Config) (*Client, error) {
 		retry:   &retrier{},
 	}
 	c.retry.probe = c.Probe
-	c.DynamicClient = dynamic.New(acceptCBOR{RESTClient: rc, support: c.support, retry: c.retry})
+	c.Interface = dynamicClient{dynamic.New(acceptCBOR{RESTClient: rc, support: c.support, retry: c.retry})}
 
 	return c, nil
+}
+
+// NewJSONClient creates a dynamic client with JSON request and response defaults.
+func NewJSONClient(config *rest.Config) (dynamic.Interface, error) {
+	rc, err := rest.UnversionedRESTClientFor(dynamicJSONConfig(config))
+	if err != nil {
+		return nil, err
+	}
+
+	return dynamicClient{dynamic.New(rc)}, nil
+}
+
+func dynamicJSONConfig(config *rest.Config) *rest.Config {
+	cfg := dynamic.ConfigFor(config)
+	cfg.ContentType = runtime.ContentTypeJSON
+	cfg.AcceptContentTypes = runtime.ContentTypeJSON
+	// As dynamic.NewForConfigAndClient does: the dynamic client builds
+	// absolute paths.
+	cfg.GroupVersion = nil
+	cfg.APIPath = "/if-you-see-this-search-for-the-break"
+
+	return cfg
 }
 
 // ProbeLater calls Probe again until the API server answers it, at intervals
@@ -299,9 +317,8 @@ func (r *retrier) plan(report func(Support, error)) {
 	r.interval = retryMinInterval
 	r.maxInterval = retryMaxInterval
 	r.next = time.Now().Add(r.interval)
-	r.mu.Unlock()
-
 	r.planned.Store(true)
+	r.mu.Unlock()
 }
 
 func (r *retrier) trigger() {
@@ -312,7 +329,7 @@ func (r *retrier) trigger() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if r.running || time.Now().Before(r.next) {
+	if !r.planned.Load() || r.running || time.Now().Before(r.next) {
 		return
 	}
 
@@ -351,8 +368,8 @@ func (r *retrier) run() {
 //
 // If the API server rejects a CBOR body with 415 Unsupported Media Type or
 // 400 Bad Request, it has not applied the request, so the request is sent
-// again in JSON. CBOR bodies are then turned off, unless JSON got the same
-// 400: that request was wrong in any format. A 400 only to CBOR comes, for
+// again in JSON. A 415 disables CBOR bodies immediately. A 400 disables them
+// only if the JSON retry succeeds. A 400 only to CBOR comes, for
 // example, from an API server before v1.36 behind the same address as a newer
 // one, during an upgrade.
 type bodyTransport struct {
@@ -384,11 +401,15 @@ func (t *bodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 
+	if resp.StatusCode == http.StatusUnsupportedMediaType {
+		t.enabled.Store(false)
+	}
+
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 
 	retry, err := t.next.RoundTrip(withBody(req, runtime.ContentTypeJSON, jsonBody))
-	if resp.StatusCode == http.StatusUnsupportedMediaType || (err == nil && retry.StatusCode != http.StatusBadRequest) {
+	if err == nil && retry.StatusCode >= http.StatusOK && retry.StatusCode < http.StatusMultipleChoices {
 		t.enabled.Store(false)
 	}
 
